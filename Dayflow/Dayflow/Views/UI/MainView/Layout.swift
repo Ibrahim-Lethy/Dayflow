@@ -66,6 +66,14 @@ extension MainView {
             state: state, title: title, category: category, start: start, end: end)
         }
       }
+      .alert("Calendar Edit", isPresented: Binding(
+        get: { calendarEditError != nil },
+        set: { if !$0 { calendarEditError = nil } }
+      )) {
+        Button("OK", role: .cancel) { calendarEditError = nil }
+      } message: {
+        Text(calendarEditError ?? "")
+      }
       .onAppear(perform: performMainLayoutOnAppear)
       .onDisappear(perform: performMainLayoutOnDisappear)
       .onChange(of: inactivity.pendingReset) { _, fired in

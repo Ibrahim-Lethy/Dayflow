@@ -57,6 +57,7 @@ struct WeekTimelineGridView: View {
   let weekRange: TimelineWeekRange
   let onSelectActivity: (TimelineActivity) -> Void
   let onClearSelection: () -> Void
+  var onCalendarEdit: (TimelineActivity, CalendarEdit) -> Void = { _, _ in }
   var onDoubleClickEmptySlot: (Date) -> Void = { _ in }
 
   // Frame of the "X hours tracked" footer label in the TimelinePane coord
@@ -433,6 +434,10 @@ struct WeekTimelineGridView: View {
             onSelectActivity(item.activity)
           }
         }
+        .calendarCardEditing(
+          item.activity, height: cardEffectiveHeight, pixelsPerMinute: WeekTimelineConfig.pixelsPerMinute,
+          day: weekRange.days[item.columnIndex].date, column: item.columnIndex, dayWidth: dayWidth,
+          onEdit: onCalendarEdit)
         .frame(width: cardWidth)
         .opacity(mutedCategoryKeys.contains(categoryFilterKey(item.categoryName)) ? 0.25 : 1)
         .animation(.easeOut(duration: 0.15), value: mutedCategoryKeys)

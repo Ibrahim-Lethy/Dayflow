@@ -13,6 +13,7 @@ struct TimelineActivity: Identifiable {
   let id: String
   let recordId: Int64?
   let batchId: Int64?  // Tracks source batch for retry functionality
+  let storedTimeRange: Range<Int>?
   let startTime: Date
   let endTime: Date
   let title: String
@@ -28,7 +29,8 @@ struct TimelineActivity: Identifiable {
   let isUserModified: Bool
 
   init(
-    id: String, recordId: Int64?, batchId: Int64?, startTime: Date, endTime: Date,
+    id: String, recordId: Int64?, batchId: Int64?, storedTimeRange: Range<Int>? = nil,
+    startTime: Date, endTime: Date,
     title: String, summary: String, detailedSummary: String, category: String,
     subcategory: String, distractions: [Distraction]?, videoSummaryURL: String?,
     screenshot: NSImage?, appSites: AppSites?, isBackupGenerated: Bool?,
@@ -37,6 +39,7 @@ struct TimelineActivity: Identifiable {
     self.id = id
     self.recordId = recordId
     self.batchId = batchId
+    self.storedTimeRange = storedTimeRange
     self.startTime = startTime
     self.endTime = endTime
     self.title = title
@@ -86,6 +89,7 @@ struct TimelineActivity: Identifiable {
       id: id,
       recordId: recordId,
       batchId: batchId,
+      storedTimeRange: storedTimeRange,
       startTime: startTime,
       endTime: endTime,
       title: title,
@@ -107,6 +111,7 @@ struct TimelineActivity: Identifiable {
       id: id,
       recordId: recordId,
       batchId: batchId,
+      storedTimeRange: storedTimeRange,
       startTime: startTime,
       endTime: endTime,
       title: newTitle,
@@ -128,6 +133,7 @@ struct TimelineActivity: Identifiable {
       id: id,
       recordId: recordId,
       batchId: batchId,
+      storedTimeRange: storedTimeRange,
       startTime: startTime,
       endTime: endTime,
       title: title,

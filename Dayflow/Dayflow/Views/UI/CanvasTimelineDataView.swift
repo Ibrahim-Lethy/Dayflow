@@ -60,6 +60,7 @@ struct CanvasTimelineDataView: View {
   let cardNormalVerticalPadding: CGFloat
   let cardHoverScale: CGFloat
   let cardPressedScale: CGFloat
+  var onCalendarEdit: (TimelineActivity, CalendarEdit) -> Void = { _, _ in }
   var onDoubleClickEmptySlot: (Date) -> Void = { _ in }
   // Categories turned off in the chip row; their cards render dimmed.
   var mutedCategoryKeys: Set<String> = []
@@ -398,7 +399,9 @@ struct CanvasTimelineDataView: View {
           hoverScale: cardHoverScale,
           pressedScale: cardPressedScale
         )
-        positionCard(card, item: item)
+        positionCard(card.calendarCardEditing(
+          item.activity, height: item.height, pixelsPerMinute: pixelsPerMinute,
+          day: selectedDate, onEdit: onCalendarEdit), item: item)
         .offset(y: item.yPosition)
         .opacity(mutedCategoryKeys.contains(categoryFilterKey(item.categoryName)) ? 0.25 : 1)
         .animation(.easeOut(duration: 0.15), value: mutedCategoryKeys)

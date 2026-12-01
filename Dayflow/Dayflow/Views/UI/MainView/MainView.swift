@@ -36,6 +36,9 @@ struct MainView: View {
   @State var showTimelineCalendarPopover = false
   @State var timelineCalendarButtonFrame: CGRect = .zero
   @State var selectedActivity: TimelineActivity? = nil
+  @State var calendarUndo: [CalendarEditUndo] = []
+  @State var calendarEditInProgress = false
+  @State var calendarEditError: String?
   @State var timelineEventEditor: TimelineEventEditorState? = nil
   @State var weekInspectorContentVisible = false
   @State var scrollToNowTick: Int = 0

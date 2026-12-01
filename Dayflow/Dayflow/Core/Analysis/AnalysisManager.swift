@@ -1043,6 +1043,7 @@ final class AnalysisManager: AnalysisManaging {
     let batchDay = batchStart.getDayInfoFor4AMBoundary().dayString
     let gapSeconds = Int(batchStart.timeIntervalSince1970) - previousCard.endTs
     guard
+      !previousCard.isUserModified,
       gapSeconds < IdleBatchRules.mergeGapSeconds,
       previousCard.day == batchDay,
       normalizedIdleValue(previousCard.category) == "idle",

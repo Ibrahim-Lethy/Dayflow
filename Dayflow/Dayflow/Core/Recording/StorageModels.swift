@@ -288,4 +288,5 @@ struct TimelineCardWithTimestamps {
   let day: String
   let distractions: [Distraction]?
   let videoSummaryURL: String?
+  let isUserModified: Bool
 }

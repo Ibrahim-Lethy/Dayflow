@@ -3,6 +3,51 @@ import Foundation
 import SwiftUI
 
 extension MainView {
+  func performCalendarEdit(_ activity: TimelineActivity, _ edit: CalendarEdit) {
+    guard let id = activity.recordId, !calendarEditInProgress else { return }
+    let start = activity.startTime
+    let end = activity.endTime
+    let storedRange = activity.storedTimeRange
+    calendarEditInProgress = true
+    Task {
+      defer { calendarEditInProgress = false }
+      do {
+        let undo = try await Task.detached(priority: .userInitiated) {
+          try StorageManager.shared.editCalendarCard(
+            id: id, expectedStart: start, expectedEnd: end, storedRange: storedRange, edit: edit)
+        }.value
+        calendarUndo.append(undo)
+        clearTimelineSelection()
+      } catch {
+        calendarEditError = error.localizedDescription
+      }
+      refreshActivitiesTrigger &+= 1
+    }
+  }
+
+  func undoCalendarEdit() {
+    guard let edit = calendarUndo.last, !calendarEditInProgress else { return }
+    calendarEditInProgress = true
+    Task {
+      defer { calendarEditInProgress = false }
+      do {
+        try await Task.detached(priority: .userInitiated) {
+          try StorageManager.shared.undoCalendarEdit(edit)
+        }.value
+        calendarUndo.removeLast()
+        clearTimelineSelection()
+      } catch {
+        calendarEditError = error.localizedDescription
+        if let eventError = error as? TimelineEventError,
+          eventError == .cardNotFound || eventError == .changedCard
+        {
+          calendarUndo.removeLast()
+        }
+      }
+      refreshActivitiesTrigger &+= 1
+    }
+  }
+
   func presentNewTimelineEvent(near preferredStart: Date? = nil) {
     let anchor = preferredStart ?? selectedDate
     let range = TimelineEventRules.snappedThirtyMinuteRange(

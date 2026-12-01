@@ -850,7 +850,8 @@ extension StorageManager {
         detailedSummary: row["detailed_summary"] ?? "",
         day: row["day"],
         distractions: distractions,
-        videoSummaryURL: row["video_summary_url"]
+        videoSummaryURL: row["video_summary_url"],
+        isUserModified: row["is_user_modified"]
       )
     }
   }
@@ -908,7 +909,8 @@ extension StorageManager {
         detailedSummary: row["detailed_summary"] ?? "",
         day: row["day"],
         distractions: distractions,
-        videoSummaryURL: row["video_summary_url"]
+        videoSummaryURL: row["video_summary_url"],
+        isUserModified: row["is_user_modified"]
       )
     }
   }
@@ -931,6 +933,9 @@ extension StorageManager {
     var cardId: Int64?
     var videoPaths: [String] = []
     try? timedWrite("saveIdleBatchCard") { db in
+      guard try calendarProtectedRanges(from: startTs, to: endTs, in: db).isEmpty else {
+        return
+      }
       let recordedZone = try recordedTimeZone(forBatch: batchId, db: db)
       let (dayString, _, _) = startDate.getDayInfoFor4AMBoundary(
         in: ClockTime.calendar(in: recordedZone))
@@ -939,10 +944,10 @@ extension StorageManager {
         db,
         sql: """
               SELECT video_summary_url FROM timeline_cards
-              WHERE batch_id = ? AND is_deleted = 0 AND video_summary_url IS NOT NULL
+              WHERE batch_id = ? AND is_deleted = 0 AND is_user_modified = 0 AND video_summary_url IS NOT NULL
           """, arguments: [batchId])
       try db.execute(
-        sql: "UPDATE timeline_cards SET is_deleted = 1 WHERE batch_id = ? AND is_deleted = 0",
+        sql: "UPDATE timeline_cards SET is_deleted = 1 WHERE batch_id = ? AND is_deleted = 0 AND is_user_modified = 0",
         arguments: [batchId])
 
       if let extendingCardId {
@@ -957,7 +962,7 @@ extension StorageManager {
           sql: """
                 UPDATE timeline_cards
                 SET end = ?, end_ts = ?, metadata = ?
-                WHERE id = ? AND is_deleted = 0
+                WHERE id = ? AND is_deleted = 0 AND is_user_modified = 0
             """,
           arguments: [
             ClockTime.label(for: endDate, in: extendedZone), endTs, metadataString,
@@ -1088,6 +1093,8 @@ extension StorageManager {
       let recordedZone = try recordedTimeZone(forBatch: batchId, db: db)
       let recordedCalendar = ClockTime.calendar(in: recordedZone)
 
+      let protected = try calendarProtectedRanges(from: fromTs, to: toTs, in: db)
+
       // Insert new cards
       for card in newCards {
         // Encode metadata object with distractions and appSites
@@ -1117,29 +1124,38 @@ extension StorageManager {
         let startTs = Int(startDate.timeIntervalSince1970)
         let endTs = Int(endDate.timeIntervalSince1970)
 
-        // Calculate the day string using 4 AM boundary rules
-        let (dayString, _, _) = startDate.getDayInfoFor4AMBoundary(in: recordedCalendar)
+        let parts = if card.category == "System" || startTs == endTs {
+          [startTs..<endTs]
+        } else {
+          TimelineEventRules.uncoveredParts(from: startTs, to: endTs, excluding: protected)
+        }
+        for part in parts {
+          let startDate = Date(timeIntervalSince1970: TimeInterval(part.lowerBound))
+          let endDate = Date(timeIntervalSince1970: TimeInterval(part.upperBound))
+          // Calculate the day string using 4 AM boundary rules
+          let (dayString, _, _) = startDate.getDayInfoFor4AMBoundary(in: recordedCalendar)
 
-        try db.execute(
-          sql: """
-                INSERT INTO timeline_cards(
-                    batch_id, start, end, start_ts, end_ts, day, title,
-                    summary, category, subcategory, detailed_summary, metadata, utc_offset
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-          arguments: [
-            batchId,
-            ClockTime.label(for: startDate, in: recordedZone),
-            ClockTime.label(for: endDate, in: recordedZone),
-            startTs, endTs, dayString, card.title,
-            card.summary, card.category, card.subcategory, card.detailedSummary, metadataString,
-            recordedZone.secondsFromGMT(for: startDate),
-          ])
+          try db.execute(
+            sql: """
+                  INSERT INTO timeline_cards(
+                      batch_id, start, end, start_ts, end_ts, day, title,
+                      summary, category, subcategory, detailed_summary, metadata, utc_offset
+                  )
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              """,
+            arguments: [
+              batchId,
+              ClockTime.label(for: startDate, in: recordedZone),
+              ClockTime.label(for: endDate, in: recordedZone),
+              part.lowerBound, part.upperBound, dayString, card.title,
+              card.summary, card.category, card.subcategory, card.detailedSummary, metadataString,
+              recordedZone.secondsFromGMT(for: startDate),
+            ])
 
-        // Capture the ID of the inserted card
-        let insertedId = db.lastInsertedRowID
-        insertedIds.append(insertedId)
+          // Capture the ID of the inserted card
+          let insertedId = db.lastInsertedRowID
+          insertedIds.append(insertedId)
+        }
       }
     }
 

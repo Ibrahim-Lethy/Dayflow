@@ -6,6 +6,8 @@ enum TimelineEventError: LocalizedError, Equatable {
   case invalidRange
   case futureEnd
   case tooLong
+  case changedCard
+  case noUniqueNeighbor
   case cardNotFound
 
   var errorDescription: String? {
@@ -15,6 +17,8 @@ enum TimelineEventError: LocalizedError, Equatable {
     case .invalidRange: return "End time must be after start time."
     case .futureEnd: return "Events cannot end in the future."
     case .tooLong: return "Events can be at most 24 hours long."
+    case .changedCard: return "That event changed. Refresh the calendar and try again."
+    case .noUniqueNeighbor: return "Merging requires one event that touches this edge."
     case .cardNotFound: return "That event no longer exists."
     }
   }
@@ -40,6 +44,20 @@ enum TimelineEventRules {
       throw TimelineEventError.tooLong
     }
     return (cleanTitle, cleanCategory, start, end)
+  }
+
+  static func uncoveredParts(
+    from start: Int, to end: Int, excluding protected: [Range<Int>]
+  ) -> [Range<Int>] {
+    guard start < end else { return [] }
+    var parts: [Range<Int>] = []
+    var cursor = start
+    for range in protected where range.upperBound > cursor && range.lowerBound < end {
+      if cursor < range.lowerBound { parts.append(cursor..<range.lowerBound) }
+      cursor = max(cursor, range.upperBound)
+    }
+    if cursor < end { parts.append(cursor..<end) }
+    return parts
   }
 
   static func snappedThirtyMinuteRange(
