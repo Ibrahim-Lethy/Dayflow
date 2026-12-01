@@ -260,6 +260,12 @@ extension StorageManager {
   func createUserTimelineCard(
     title: String, category: String, start: Date, end: Date
   ) throws -> Int64 {
+    try createUserTimelineCard(title: title, category: category, start: start, end: end, projectTags: [])
+  }
+
+  func createUserTimelineCard(
+    title: String, category: String, start: Date, end: Date, projectTags: [String]
+  ) throws -> Int64 {
     let values = try TimelineEventRules.validated(
       title: title, category: category, start: start, end: end)
     let formatter = Self.timelineClockFormatter
@@ -281,12 +287,25 @@ extension StorageManager {
           day, values.title, values.category, utcOffset,
         ]
       )
-      return db.lastInsertedRowID
+      let id = db.lastInsertedRowID
+      if !projectTags.isEmpty {
+        try saveProjectCorrection(id: id, category: values.category, tags: projectTags, rule: nil, in: db)
+      }
+      return id
     }
   }
 
   func updateUserTimelineCard(
     id: Int64, title: String, category: String, start: Date, end: Date
+  ) throws {
+    try updateUserTimelineCard(
+      id: id, title: title, category: category, start: start, end: end, projectTags: nil)
+  }
+
+  func updateUserTimelineCard(
+    id: Int64, title: String, category: String, start: Date, end: Date,
+    projectTags: [String]?, projectRule: ProjectRuleMatch? = nil,
+    preserveStoredTime: Bool = false
   ) throws {
     let values = try TimelineEventRules.validated(
       title: title, category: category, start: start, end: end)
@@ -295,20 +314,31 @@ extension StorageManager {
     let utcOffset = Calendar.current.timeZone.secondsFromGMT(for: values.start)
 
     try timedWrite("updateUserTimelineCard") { db in
-      try db.execute(
-        sql: """
-              UPDATE timeline_cards
-              SET title = ?, category = ?, start = ?, end = ?,
-                  start_ts = ?, end_ts = ?, day = ?, utc_offset = ?, is_user_modified = 1
-              WHERE id = ? AND is_deleted = 0
-          """,
-        arguments: [
-          values.title, values.category, formatter.string(from: values.start),
-          formatter.string(from: values.end), Int(values.start.timeIntervalSince1970),
-          Int(values.end.timeIntervalSince1970), day, utcOffset, id,
-        ]
-      )
+      if preserveStoredTime {
+        try db.execute(sql: """
+          UPDATE timeline_cards SET title = ?, category = ?, is_user_modified = 1
+          WHERE id = ? AND is_deleted = 0
+          """, arguments: [values.title, values.category, id])
+      } else {
+        try db.execute(
+          sql: """
+                UPDATE timeline_cards
+                SET title = ?, category = ?, start = ?, end = ?,
+                    start_ts = ?, end_ts = ?, day = ?, utc_offset = ?, is_user_modified = 1
+                WHERE id = ? AND is_deleted = 0
+            """,
+          arguments: [
+            values.title, values.category, formatter.string(from: values.start),
+            formatter.string(from: values.end), Int(values.start.timeIntervalSince1970),
+            Int(values.end.timeIntervalSince1970), day, utcOffset, id,
+          ]
+        )
+      }
       guard db.changesCount == 1 else { throw TimelineEventError.cardNotFound }
+      if let projectTags {
+        try saveProjectCorrection(id: id, category: values.category, tags: projectTags,
+          rule: projectRule, in: db)
+      }
     }
   }
 
@@ -541,6 +571,7 @@ extension StorageManager {
     var distractions: [Distraction]? = nil
     var appSites: AppSites? = nil
     var isBackupGenerated: Bool? = nil
+    var projectTags: [String]?
     if let metadataString: String = row["metadata"],
       let jsonData = metadataString.data(using: .utf8)
     {
@@ -548,6 +579,7 @@ extension StorageManager {
         distractions = meta.distractions
         appSites = meta.appSites
         isBackupGenerated = meta.isBackupGenerated
+        projectTags = meta.projectTags
       } else if let legacy = try? decoder.decode([Distraction].self, from: jsonData) {
         distractions = legacy
       }
@@ -574,7 +606,8 @@ extension StorageManager {
       startTs: row["start_ts"],
       endTs: row["end_ts"],
       utcOffset: row["utc_offset"],
-      isUserModified: (row["is_user_modified"] as Int? ?? 0) != 0
+      isUserModified: (row["is_user_modified"] as Int? ?? 0) != 0,
+      projectTags: projectTags
     )
   }
 
@@ -850,7 +883,8 @@ extension StorageManager {
         detailedSummary: row["detailed_summary"] ?? "",
         day: row["day"],
         distractions: distractions,
-        videoSummaryURL: row["video_summary_url"]
+        videoSummaryURL: row["video_summary_url"],
+        isUserModified: row["is_user_modified"]
       )
     }
   }
@@ -908,7 +942,8 @@ extension StorageManager {
         detailedSummary: row["detailed_summary"] ?? "",
         day: row["day"],
         distractions: distractions,
-        videoSummaryURL: row["video_summary_url"]
+        videoSummaryURL: row["video_summary_url"],
+        isUserModified: row["is_user_modified"]
       )
     }
   }
@@ -939,10 +974,10 @@ extension StorageManager {
         db,
         sql: """
               SELECT video_summary_url FROM timeline_cards
-              WHERE batch_id = ? AND is_deleted = 0 AND video_summary_url IS NOT NULL
+              WHERE batch_id = ? AND is_deleted = 0 AND is_user_modified = 0 AND video_summary_url IS NOT NULL
           """, arguments: [batchId])
       try db.execute(
-        sql: "UPDATE timeline_cards SET is_deleted = 1 WHERE batch_id = ? AND is_deleted = 0",
+        sql: "UPDATE timeline_cards SET is_deleted = 1 WHERE batch_id = ? AND is_deleted = 0 AND is_user_modified = 0",
         arguments: [batchId])
 
       if let extendingCardId {
@@ -957,7 +992,7 @@ extension StorageManager {
           sql: """
                 UPDATE timeline_cards
                 SET end = ?, end_ts = ?, metadata = ?
-                WHERE id = ? AND is_deleted = 0
+                WHERE id = ? AND is_deleted = 0 AND is_user_modified = 0
             """,
           arguments: [
             ClockTime.label(for: endDate, in: extendedZone), endTs, metadataString,
@@ -1141,6 +1176,7 @@ extension StorageManager {
         let insertedId = db.lastInsertedRowID
         insertedIds.append(insertedId)
       }
+      try applyProjectRules(to: insertedIds, in: db)
     }
 
     return (insertedIds, videoPaths)

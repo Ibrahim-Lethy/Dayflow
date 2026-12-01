@@ -94,6 +94,8 @@ extension GeminiDirectProvider {
       - primary: the main app used in the card (canonical domain, lowercase, no protocol).
       - secondary: another meaningful app used, or the enclosing app (e.g., browser). Omit if there isn't a clear one.
 
+      Set appSites.workspace to the exact project name or workspace slug only when clearly identified by the source. Otherwise omit it.
+
       Be specific: docs.google.com not google.com, mail.google.com not google.com.
 
       Common mappings:
@@ -366,9 +368,10 @@ extension GeminiDirectProvider {
       "properties": [
         "primary": ["type": "STRING"],
         "secondary": ["type": "STRING"],
+        "workspace": ["type": "STRING"],
       ],
       "required": [],
-      "propertyOrdering": ["primary", "secondary"],
+      "propertyOrdering": ["primary", "secondary", "workspace"],
     ]
 
     let cardSchema: [String: Any] = [

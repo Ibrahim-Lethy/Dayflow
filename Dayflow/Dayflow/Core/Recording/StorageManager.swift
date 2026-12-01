@@ -730,6 +730,16 @@ final class StorageManager: StorageManaging, @unchecked Sendable {
         print("✅ Added time_zone column to analysis_batches")
       }
 
+      try db.execute(sql: """
+        CREATE TABLE IF NOT EXISTS timeline_project_rules (
+          kind TEXT NOT NULL,
+          source TEXT NOT NULL,
+          category TEXT NOT NULL,
+          tags TEXT NOT NULL,
+          PRIMARY KEY (kind, source)
+        )
+        """)
+
       // Migration: each card's UTC offset (seconds) in the zone it was recorded in. Older cards
       // get theirs from the gap between their clock label and their start timestamp.
       if !timelineCardsColumns.contains("utc_offset") {

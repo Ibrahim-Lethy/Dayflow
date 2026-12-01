@@ -40,17 +40,23 @@ extension MainView {
     title: String,
     category: String,
     start: Date,
-    end: Date
+    end: Date,
+    projectTags: [String],
+    projectRule: ProjectRuleMatch?
   ) async throws {
     let recordId = state.recordId
+    let preserveStoredTime = start == state.start && end == state.end
+    let savedTags = projectRule != nil || projectTags != (state.activity?.projectTags ?? [])
+      ? projectTags : nil
     _ = try await Task.detached(priority: .userInitiated) {
       if let recordId {
         try StorageManager.shared.updateUserTimelineCard(
-          id: recordId, title: title, category: category, start: start, end: end)
+          id: recordId, title: title, category: category, start: start, end: end,
+          projectTags: savedTags, projectRule: projectRule, preserveStoredTime: preserveStoredTime)
         return recordId
       }
       return try StorageManager.shared.createUserTimelineCard(
-        title: title, category: category, start: start, end: end)
+        title: title, category: category, start: start, end: end, projectTags: projectTags)
     }.value
 
     if let activity = state.activity {
@@ -58,7 +64,8 @@ extension MainView {
         title: title.trimmingCharacters(in: .whitespacesAndNewlines),
         category: category,
         start: start,
-        end: end
+        end: end,
+        projectTags: projectTags
       )
     }
     refreshActivitiesTrigger &+= 1

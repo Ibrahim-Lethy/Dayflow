@@ -26,13 +26,14 @@ struct TimelineActivity: Identifiable {
   let appSites: AppSites?
   let isBackupGenerated: Bool?
   let isUserModified: Bool
+  let projectTags: [String]
 
   init(
     id: String, recordId: Int64?, batchId: Int64?, startTime: Date, endTime: Date,
     title: String, summary: String, detailedSummary: String, category: String,
     subcategory: String, distractions: [Distraction]?, videoSummaryURL: String?,
     screenshot: NSImage?, appSites: AppSites?, isBackupGenerated: Bool?,
-    isUserModified: Bool = false
+    isUserModified: Bool = false, projectTags: [String] = []
   ) {
     self.id = id
     self.recordId = recordId
@@ -50,6 +51,7 @@ struct TimelineActivity: Identifiable {
     self.appSites = appSites
     self.isBackupGenerated = isBackupGenerated
     self.isUserModified = isUserModified
+    self.projectTags = projectTags
   }
 
   /// What the card shows as its title when the batch is waiting rather than failed, such as
@@ -81,6 +83,11 @@ struct TimelineActivity: Identifiable {
     return String(hash, radix: 36)
   }
 
+  func matchesProjectTag(_ tag: String?) -> Bool {
+    guard let tag else { return true }
+    return projectTags.contains { $0.caseInsensitiveCompare(tag) == .orderedSame }
+  }
+
   func withCategory(_ newCategory: String) -> TimelineActivity {
     TimelineActivity(
       id: id,
@@ -98,7 +105,7 @@ struct TimelineActivity: Identifiable {
       screenshot: screenshot,
       appSites: appSites,
       isBackupGenerated: isBackupGenerated,
-      isUserModified: isUserModified
+      isUserModified: isUserModified, projectTags: projectTags
     )
   }
 
@@ -119,7 +126,7 @@ struct TimelineActivity: Identifiable {
       screenshot: screenshot,
       appSites: appSites,
       isBackupGenerated: isBackupGenerated,
-      isUserModified: isUserModified
+      isUserModified: isUserModified, projectTags: projectTags
     )
   }
 
@@ -140,17 +147,19 @@ struct TimelineActivity: Identifiable {
       screenshot: screenshot,
       appSites: appSites,
       isBackupGenerated: isBackupGenerated,
-      isUserModified: isUserModified
+      isUserModified: isUserModified, projectTags: projectTags
     )
   }
 
-  func withUserEdit(title: String, category: String, start: Date, end: Date) -> TimelineActivity {
+  func withUserEdit(
+    title: String, category: String, start: Date, end: Date, projectTags: [String]
+  ) -> TimelineActivity {
     TimelineActivity(
       id: id, recordId: recordId, batchId: batchId, startTime: start, endTime: end,
       title: title, summary: summary, detailedSummary: detailedSummary, category: category,
       subcategory: subcategory, distractions: distractions, videoSummaryURL: videoSummaryURL,
       screenshot: screenshot, appSites: appSites, isBackupGenerated: isBackupGenerated,
-      isUserModified: true
+      isUserModified: true, projectTags: projectTags
     )
   }
 }

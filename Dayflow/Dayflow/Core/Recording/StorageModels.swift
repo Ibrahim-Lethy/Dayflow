@@ -84,6 +84,7 @@ struct TimelineCard: Codable, Sendable, Identifiable {
   /// Seconds east of UTC in the zone the card was recorded in. Nil when unknown.
   var utcOffset: Int? = nil
   let isUserModified: Bool
+  let projectTags: [String]?
 
   init(
     id: UUID = UUID(),
@@ -105,7 +106,8 @@ struct TimelineCard: Codable, Sendable, Identifiable {
     startTs: Int? = nil,
     endTs: Int? = nil,
     utcOffset: Int? = nil,
-    isUserModified: Bool = false
+    isUserModified: Bool = false,
+    projectTags: [String]? = nil
   ) {
     self.startTs = startTs
     self.endTs = endTs
@@ -127,6 +129,7 @@ struct TimelineCard: Codable, Sendable, Identifiable {
     self.appSites = appSites
     self.isBackupGenerated = isBackupGenerated
     self.isUserModified = isUserModified
+    self.projectTags = projectTags
   }
 }
 
@@ -262,6 +265,7 @@ struct TimelineMetadata: Codable {
   let appSites: AppSites?
   let isBackupGenerated: Bool?
   let idle: IdleCardMetadata?
+  var projectTags: [String]? = nil
 }
 
 struct AnalysisBatchDebugEntry: Sendable {
@@ -288,4 +292,5 @@ struct TimelineCardWithTimestamps {
   let day: String
   let distractions: [Distraction]?
   let videoSummaryURL: String?
+  let isUserModified: Bool
 }

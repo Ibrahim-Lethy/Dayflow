@@ -63,6 +63,7 @@ struct CanvasTimelineDataView: View {
   var onDoubleClickEmptySlot: (Date) -> Void = { _ in }
   // Categories turned off in the chip row; their cards render dimmed.
   var mutedCategoryKeys: Set<String> = []
+  var projectTagFilter: String?
 
   @Environment(\.dayflowTheme) private var theme
   @State private var selectedCardId: String? = nil
@@ -359,7 +360,8 @@ struct CanvasTimelineDataView: View {
           }
         )
         .pointingHandCursor(enabled: selectedCardId != nil || selectedActivity != nil)
-      ForEach(Array(positionedActivities.enumerated()), id: \.element.id) { index, item in
+      let visible = positionedActivities.filter { $0.activity.matchesProjectTag(projectTagFilter) }
+      ForEach(Array(visible.enumerated()), id: \.element.id) { index, item in
         let isVisible = cardEntranceProgress[item.id] ?? false
         let card = CanvasActivityCard(
           title: item.title,

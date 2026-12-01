@@ -167,17 +167,23 @@ extension MainView {
 
   private var timelineContent: some View {
     VStack(alignment: .leading, spacing: 12) {
-      TabFilterBar(
-        categories: categoryStore.editableCategories,
-        idleCategory: categoryStore.idleCategory,
-        mutedCategoryKeys: $mutedCategoryKeys,
-        onManageCategories: { showCategoryEditor = true },
-        onMoveCategory: { id, targetID in
-          categoryStore.moveCategory(id: id, toPositionOf: targetID)
-        }
-      )
-      .padding(.leading, 10 + TimelineAlignment.categoryRowInset)
-      .opacity(contentOpacity)
+      HStack(spacing: 8) {
+        TabFilterBar(
+          categories: categoryStore.editableCategories,
+          idleCategory: categoryStore.idleCategory,
+          mutedCategoryKeys: $mutedCategoryKeys,
+          onManageCategories: { showCategoryEditor = true },
+          onMoveCategory: { id, targetID in
+            categoryStore.moveCategory(id: id, toPositionOf: targetID)
+          }
+        )
+        .padding(.leading, 10 + TimelineAlignment.categoryRowInset)
+        .opacity(contentOpacity)
+        ProjectTagFilter(selection: $selectedProjectTag, refresh: refreshActivitiesTrigger)
+      }
+      .onChange(of: selectedProjectTag) {
+        clearTimelineSelection()
+      }
 
       ZStack(alignment: .topLeading) {
         switch timelineMode {
@@ -205,7 +211,8 @@ extension MainView {
             cardHoverScale: TimelineCardLayout.hoverScale,
             cardPressedScale: TimelineCardLayout.pressedScale,
             onDoubleClickEmptySlot: { presentNewTimelineEvent(near: $0) },
-            mutedCategoryKeys: mutedCategoryKeys
+            mutedCategoryKeys: mutedCategoryKeys,
+            projectTagFilter: selectedProjectTag
           )
           // Day is the zoomed-IN view (1/7 of a week). Entering Day feels
           // like diving into a single column: grow from 0.95 → 1 + fade in.
@@ -227,7 +234,8 @@ extension MainView {
             weeklyHoursFrame: weeklyHoursFrame,
             footerState: timelineFooterState,
             hideCardsForModeSwitch: hideWeekCardsDuringModeSwitch,
-            mutedCategoryKeys: mutedCategoryKeys
+            mutedCategoryKeys: mutedCategoryKeys,
+            projectTagFilter: selectedProjectTag
           )
           // Week is the zoomed-OUT view (7 days). Entering Week from Day
           // feels like pulling back: start at 1.05 (slightly too large) and
