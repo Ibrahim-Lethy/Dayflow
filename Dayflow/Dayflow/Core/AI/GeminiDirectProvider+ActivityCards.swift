@@ -160,7 +160,7 @@ extension GeminiDirectProvider {
     var finalResponse = ""
     var finalCards: [ActivityCardData] = []
 
-    var modelState = ModelRunState(models: modelsToTry)
+    var modelState = ModelRunState(models: try modelsToTry())
     let callGroupId = UUID().uuidString
 
     while attempt < maxRetries {
@@ -281,6 +281,11 @@ extension GeminiDirectProvider {
 
           // Moving to the next model doesn't use up a retry, so every model in the chain gets tried.
           continue
+        }
+
+        if (error as NSError).userInfo[Self.dailyQuotaErrorKey] as? Bool == true {
+          _ = try modelsToTry()
+          throw error
         }
 
         // Normal error handling with backoff
@@ -495,10 +500,8 @@ extension GeminiDirectProvider {
         )
         logGeminiFailure(
           context: "cards.httpError", attempt: attempt, response: response, data: data, error: nil)
-        noteModelRefused(model, status: httpResponse.statusCode, body: data)
-        throw NSError(
-          domain: "GeminiError", code: httpResponse.statusCode,
-          userInfo: [NSLocalizedDescriptionKey: errorMessage])
+        throw modelHTTPError(
+          model, status: httpResponse.statusCode, body: data, message: errorMessage)
       }
 
       // HTTP status is good (200-299), now validate content

@@ -12,9 +12,8 @@ extension GeminiDirectProvider {
   /// counts: older Flash models keep the transcribe-then-generate path. While the selected
   /// model is out of quota the two-step path runs instead, on the next model that is not.
   var supportsOneStepTimeline: Bool {
-    // `modelsToTry` leaves out models that are out of quota, unless every one of them is.
     modelPreference.primary.supportsOneStepTimeline
-      && modelsToTry.first == modelPreference.primary
+      && (try? modelsToTry().first) == modelPreference.primary
   }
 
   /// One call that reads the batch's 1 fps video and writes the timeline cards, with no
@@ -36,6 +35,12 @@ extension GeminiDirectProvider {
         userInfo: [
           NSLocalizedDescriptionKey: "\(model.rawValue) does not write cards in one step."
         ])
+    }
+
+    guard try modelsToTry().first == model else {
+      throw NSError(
+        domain: "GeminiOneStep", code: 429,
+        userInfo: [NSLocalizedDescriptionKey: "The primary Gemini model is in cooldown."])
     }
 
     let callStart = Date()

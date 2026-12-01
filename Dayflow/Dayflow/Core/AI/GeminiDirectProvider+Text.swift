@@ -21,7 +21,7 @@ extension GeminiDirectProvider {
     let maxRetries = 4
     var attempt = 0
     var lastError: Error?
-    var modelState = ModelRunState(models: modelsToTry)
+    var modelState = ModelRunState(models: try modelsToTry())
 
     while attempt < maxRetries {
       do {
@@ -48,7 +48,6 @@ extension GeminiDirectProvider {
           operation: "generateText", duration: requestDuration, status: httpResponse.statusCode)
 
         if httpResponse.statusCode >= 400 {
-          noteModelRefused(activeModel, status: httpResponse.statusCode, body: data)
           var errorMessage = "HTTP \(httpResponse.statusCode) error"
           if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let error = json["error"] as? [String: Any],
@@ -56,9 +55,8 @@ extension GeminiDirectProvider {
           {
             errorMessage = message
           }
-          throw NSError(
-            domain: "GeminiError", code: httpResponse.statusCode,
-            userInfo: [NSLocalizedDescriptionKey: errorMessage])
+          throw modelHTTPError(
+            activeModel, status: httpResponse.statusCode, body: data, message: errorMessage)
         }
 
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -110,6 +108,11 @@ extension GeminiDirectProvider {
 
           // Moving to the next model doesn't use up a retry, so every model in the chain gets tried.
           continue
+        }
+
+        if (error as NSError).userInfo[Self.dailyQuotaErrorKey] as? Bool == true {
+          _ = try modelsToTry()
+          throw error
         }
 
         let strategy = classifyError(error)

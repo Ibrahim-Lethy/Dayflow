@@ -431,12 +431,19 @@ extension StorageManager {
     defer { pruneAccessibilityLogs() }
     do {
       let limit = StoragePreferences.recordingsLimitBytes
+      let trimProcessed = StoragePreferences.trimsProcessedRecordings
+
+      if trimProcessed {
+        let cutoff = Date().addingTimeInterval(-StoragePreferences.processedRecordingRetention)
+        try expireProcessedRecordingSegments(before: cutoff)
+        cleanupRecordingStragglers()
+      }
 
       if limit == Int64.max {
         return  // Unlimited storage - skip purge
       }
 
-      cleanupRecordingStragglers()
+      if !trimProcessed { cleanupRecordingStragglers() }
 
       // Check current size after cleaning orphans
       let currentSize = try fileMgr.allocatedSizeOfDirectory(at: root)
@@ -511,22 +518,50 @@ extension StorageManager {
     AccessibilityLogStore.shared.prune(before: cutoff)
   }
 
+  /// A segment file may contain frames from several batches. Expire it only
+  /// when every live frame is old enough and belongs solely to finished batches.
+  func expireProcessedRecordingSegments(before cutoff: Date) throws {
+    let activeSegmentPath = FrameStore.shared.activeSegmentPath ?? ""
+    try timedWrite("expireProcessedRecordingSegments") { db in
+      try db.execute(
+        sql: """
+              WITH eligible_paths AS (
+                SELECT s.file_path
+                FROM screenshots s
+                WHERE s.is_deleted = 0 AND s.file_path <> ?
+                GROUP BY s.file_path
+                HAVING MAX(s.captured_at) < ?
+                  AND MIN(EXISTS (
+                    SELECT 1 FROM batch_screenshots bs WHERE bs.screenshot_id = s.id
+                  )) = 1
+                  AND MAX(EXISTS (
+                    SELECT 1
+                    FROM batch_screenshots bs
+                    JOIN analysis_batches b ON b.id = bs.batch_id
+                    WHERE bs.screenshot_id = s.id
+                      AND b.status NOT IN ('completed', 'analyzed', 'skipped_short')
+                  )) = 0
+              )
+              UPDATE screenshots SET is_deleted = 1
+              WHERE is_deleted = 0 AND file_path IN (SELECT file_path FROM eligible_paths)
+          """,
+        arguments: [activeSegmentPath, Int(cutoff.timeIntervalSince1970)])
+    }
+  }
+
   func cleanupRecordingStragglers() {
-    // Delete any recordings that are not referenced by active screenshots.
     // Read the active segment before the row snapshot so a segment opened in between is covered.
     let activeSegmentPath = FrameStore.shared.activeSegmentPath
-    let activeScreenshotPaths: Set<String> = Set(
-      (try? timedRead("activeScreenshotPaths") { db in
-        try Row.fetchAll(
-          db,
-          sql: """
-                SELECT file_path
-                FROM screenshots
-                WHERE is_deleted = 0
-            """
-        )
-        .compactMap { $0["file_path"] as? String }
-      }) ?? [])
+    let activeScreenshotPaths: Set<String>
+    do {
+      activeScreenshotPaths = try timedRead("activeScreenshotPaths") { db in
+        Set(try String.fetchAll(
+          db, sql: "SELECT DISTINCT file_path FROM screenshots WHERE is_deleted = 0"))
+      }
+    } catch {
+      print("⚠️ Skipping recording cleanup because the screenshot index could not be read: \(error)")
+      return
+    }
 
     guard
       let enumerator = fileMgr.enumerator(

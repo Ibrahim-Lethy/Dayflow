@@ -16,6 +16,7 @@ final class StorageSettingsViewModel: ObservableObject {
   @Published var timelapsesLimitIndex: Int
   @Published var showLimitConfirmation = false
   @Published var pendingLimit: PendingLimit?
+  @Published private(set) var trimsProcessedRecordings = StoragePreferences.trimsProcessedRecordings
   @Published var captureHeight: Int = ScreenshotConfig.captureHeight
   @Published var captureInterval: TimeInterval = ScreenshotConfig.interval
   /// Measured from the last hour of finalized segments; nil until enough has been recorded.
@@ -133,6 +134,14 @@ final class StorageSettingsViewModel: ObservableObject {
         localized:
           "Measured over the last hour: \(usageFormatter.string(fromByteCount: observedBytesPerHour)) per hour"
       )
+  }
+
+  func setTrimsProcessedRecordings(_ enabled: Bool) {
+    StoragePreferences.trimsProcessedRecordings = enabled
+    trimsProcessedRecordings = enabled
+    if enabled {
+      StorageManager.shared.purgeNow { [weak self] in self?.refreshStorageMetrics(force: true) }
+    }
   }
 
   func storageFooterText() -> String {

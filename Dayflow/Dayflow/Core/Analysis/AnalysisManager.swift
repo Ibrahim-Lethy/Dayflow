@@ -50,11 +50,28 @@ final class AnalysisManager: AnalysisManaging {
   private var isProcessing = false
   private let queue = DispatchQueue(label: "com.dayflow.geminianalysis.queue", qos: .utility)
 
-  // Automatic catch-up: after any batch succeeds, failed batches from the last
-  // 24 hours are retried one at a time. The three properties below are only
-  // touched on `queue`.
-  private let maxAutomaticRetriesPerBatch = 3
-  private var automaticRetryCounts: [Int64: Int] = [:]
+  private struct AutomaticRetry: Codable, Equatable {
+    var attempts = 0
+    var nextAttemptAt = Date.distantPast
+    var deferredForDailyQuota = false
+  }
+
+  // Accessed only on queue. Persist the attempts so relaunching doesn't reset the budget.
+  private static let automaticRetriesKey = "analysisAutomaticRetries"
+  private let automaticRetryLookback: TimeInterval = 48 * 3600
+  private let automaticRetryDelays: [TimeInterval] = [5 * 60, 15 * 60, 60 * 60]
+  private var nextScheduledCatchUp = Date.distantPast
+  private var automaticRetries: [Int64: AutomaticRetry] = {
+    guard let data = UserDefaults.standard.data(forKey: automaticRetriesKey) else { return [:] }
+    return (try? JSONDecoder().decode([Int64: AutomaticRetry].self, from: data)) ?? [:]
+  }() {
+    didSet {
+      guard automaticRetries != oldValue else { return }
+      if let data = try? JSONEncoder().encode(automaticRetries) {
+        UserDefaults.standard.set(data, forKey: Self.automaticRetriesKey)
+      }
+    }
+  }
   private var isCatchingUpFailedBatches = false
   private var isManualRetryRunning = false
   private var appActiveObserver: NSObjectProtocol?
@@ -407,6 +424,15 @@ final class AnalysisManager: AnalysisManaging {
         return
       }
 
+      guard !self.isBatchInFlight(batchId) else {
+        DispatchQueue.main.async {
+          completion(.failure(NSError(
+            domain: "AnalysisManager", code: 5,
+            userInfo: [NSLocalizedDescriptionKey: "This batch is already processing."])))
+        }
+        return
+      }
+
       // Reset batch state and clear observations
       self.store.deleteObservations(forBatchIds: [batchId])
       let resetBatchIds = Set(self.store.resetBatchStatuses(forBatchIds: [batchId]))
@@ -446,6 +472,21 @@ final class AnalysisManager: AnalysisManaging {
     }
   }
 
+  func resumeAfterGeminiConfigurationChange() {
+    ProviderHoldStore.shared.clear(.gemini)
+    queue.async { [weak self] in
+      guard let self else { return }
+      self.automaticRetries = self.automaticRetries.mapValues { saved in
+        guard saved.deferredForDailyQuota else { return saved }
+        var retry = saved
+        retry.deferredForDailyQuota = false
+        retry.nextAttemptAt = .distantPast
+        return retry
+      }
+      self.catchUpFailedBatches(reason: "gemini_configuration_changed")
+    }
+  }
+
   @objc private func timerFired() { triggerAnalysisNow() }
 
   // MARK: - Automatic catch-up of failed batches
@@ -456,9 +497,7 @@ final class AnalysisManager: AnalysisManaging {
     catchUpFailedBatches(reason: "batch_succeeded")
   }
 
-  /// Retries failed and waiting batches from the last 24 hours. Called after a success, and
-  /// when something that was in the way is gone: the Mac woke up, the internet came back, or
-  /// the user signed back in to their provider.
+  /// Retries recent batches on a timer and after a success, wake, or reconnection.
   func catchUpFailedBatches(reason: String) {
     queue.async { [weak self] in
       guard let self else { return }
@@ -492,8 +531,12 @@ final class AnalysisManager: AnalysisManaging {
       retryFailedBatch(at: index + 1, in: batchIds)
       return
     }
-    automaticRetryCounts[batchId, default: 0] += 1
-    let attempt = automaticRetryCounts[batchId, default: 0]
+    var retry = automaticRetries[batchId, default: AutomaticRetry()]
+    retry.attempts += 1
+    retry.deferredForDailyQuota = false
+    let attempt = retry.attempts
+    retry.nextAttemptAt = Date().addingTimeInterval(automaticRetryDelays[attempt - 1])
+    automaticRetries[batchId] = retry
 
     reprocessBatch(batchId, stepHandler: { _ in }) { [weak self] result in
       guard let self else { return }
@@ -504,8 +547,8 @@ final class AnalysisManager: AnalysisManaging {
         succeeded = true
       case .failure(let error):
         succeeded = false
-        // The batch wasn't sent, or sleep cut it short. That doesn't use up one of its tries.
-        isStillWaiting = error is BatchHeldError
+        // An interrupted or deferred batch doesn't use up one of its tries.
+        isStillWaiting = error is BatchHeldError || error is GeminiDailyQuotaError
       }
 
       if !isStillWaiting {
@@ -520,11 +563,11 @@ final class AnalysisManager: AnalysisManaging {
 
       self.queue.async {
         if succeeded {
-          self.automaticRetryCounts[batchId] = nil
+          self.automaticRetries[batchId] = nil
           self.retryFailedBatch(at: index + 1, in: batchIds)
         } else {
           if isStillWaiting {
-            self.automaticRetryCounts[batchId] = max(0, attempt - 1)
+            self.automaticRetries[batchId]?.attempts = attempt - 1
           }
           self.isCatchingUpFailedBatches = false
         }
@@ -532,37 +575,28 @@ final class AnalysisManager: AnalysisManaging {
     }
   }
 
-  /// Failed batches from the last 24 hours that still show a failed card with
-  /// recordings behind it, oldest first, skipping any that already used up
-  /// their automatic tries. A batch left in "processing" by a quit mid-retry
-  /// counts as failed; one the LLM is working on right now does not.
+  /// Keep only recent failures that still have a visible error card and usable recordings.
+  /// A newer successful batch may have replaced a failure's card in the meantime.
   private func failedBatchIdsToRetryAutomatically(now: Date = Date()) -> [Int64] {
-    let cutoff = Int(now.timeIntervalSince1970 - maxLookback)
-    let recentFailedBatches = store.allBatches()
-      .filter { $0.status == "failed" || $0.status == "processing" }
-      .filter { $0.start >= cutoff && !isBatchInFlight($0.id) }
-      .filter { automaticRetryCounts[$0.id, default: 0] < maxAutomaticRetriesPerBatch }
-      .sorted { $0.start < $1.start }
-    guard !recentFailedBatches.isEmpty else { return [] }
+    let cutoff = Int(now.timeIntervalSince1970 - automaticRetryLookback)
+    let recentBatches = store.allBatches().filter { $0.start >= cutoff }
+    let recentIDs = Set(recentBatches.map(\.id))
+    automaticRetries = automaticRetries.filter { recentIDs.contains($0.key) }
 
-    // Only batches whose failed card is still on the timeline. A later batch's
-    // cards can replace an older failed card, and retrying that batch would
-    // write overlapping cards.
-    let days = Set([
-      now.getDayInfoFor4AMBoundary().dayString,
-      now.addingTimeInterval(-maxLookback).getDayInfoFor4AMBoundary().dayString,
-    ])
-    var retryableBatchIds = Set<Int64>()
-    for day in days {
-      for card in store.fetchTimelineCards(forDay: day)
-      where TimelineActivityLoader.isRetryableFailedCard(card, storageManager: store) {
-        if let batchId = card.batchId {
-          retryableBatchIds.insert(batchId)
+    return recentBatches
+      .filter { $0.status == "failed" || $0.status == "processing" }
+      .filter { !isBatchInFlight($0.id) }
+      .filter { batch in
+        guard let retry = automaticRetries[batch.id] else { return true }
+        return retry.attempts < automaticRetryDelays.count && retry.nextAttemptAt <= now
+      }
+      .sorted { $0.start < $1.start }
+      .filter { batch in
+        store.fetchTimelineCards(forBatch: batch.id).contains { card in
+          TimelineActivityLoader.isRetryableFailedCard(card, storageManager: store)
         }
       }
-    }
-
-    return recentFailedBatches.map(\.id).filter { retryableBatchIds.contains($0) }
+      .map(\.id)
   }
 
   private func processRecordings() {
@@ -578,6 +612,12 @@ final class AnalysisManager: AnalysisManaging {
     let batchIDs = batches.compactMap(saveScreenshotBatch)
     // 4. Fire LLM for each batch
     for id in batchIDs { queueLLMRequest(batchId: id) }
+
+    let now = Date()
+    if now >= nextScheduledCatchUp {
+      nextScheduledCatchUp = now.addingTimeInterval(5 * 60)
+      catchUpFailedBatches(reason: "timer")
+    }
   }
 
   private func queueLLMRequest(
@@ -712,6 +752,14 @@ final class AnalysisManager: AnalysisManaging {
         transaction?.finish(status: .internalError)
 
         self.markBatchFailed(batchId: batchId, reason: err.localizedDescription)
+        if let quotaError = err as? GeminiDailyQuotaError {
+          self.queue.async {
+            var retry = self.automaticRetries[batchId, default: AutomaticRetry()]
+            retry.deferredForDailyQuota = true
+            retry.nextAttemptAt = quotaError.retryAt
+            self.automaticRetries[batchId] = retry
+          }
+        }
         completion?(.failure(err))
       }
     }

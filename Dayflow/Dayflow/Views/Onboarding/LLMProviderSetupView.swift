@@ -785,6 +785,9 @@ struct LLMProviderSetupView: View {
         }
       }
       GeminiModelPreference(primary: setupState.geminiModel).save()
+      let configuredKey = KeychainManager.shared.retrieve(for: "gemini") ?? cleanedKey
+      GeminiModelCooldowns.shared.clear(apiKey: configuredKey)
+      AnalysisManager.shared.resumeAfterGeminiConfigurationChange()
     }
 
     // Save local endpoint for local engine selection

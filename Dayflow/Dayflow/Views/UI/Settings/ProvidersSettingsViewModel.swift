@@ -723,6 +723,7 @@ final class ProvidersSettingsViewModel: ObservableObject {
     guard model != savedGeminiModel else { return }
     savedGeminiModel = model
     GeminiModelPreference(primary: model).save()
+    AnalysisManager.shared.resumeAfterGeminiConfigurationChange()
 
     Task { @MainActor in
       AnalyticsService.shared.capture(

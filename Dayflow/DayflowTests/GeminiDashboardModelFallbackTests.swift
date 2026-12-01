@@ -3,33 +3,53 @@ import XCTest
 @testable import Dayflow
 
 final class GeminiDashboardModelFallbackTests: XCTestCase {
-  func testCoolingModelsAreSkippedUntilTheCooldownEndsButNeverAllOfThem() {
+  func testCoolingModelsAreSkippedUntilTheCooldownEndsButNeverAllOfThem() throws {
     let cooldowns = GeminiModelCooldowns()
     let now = Date(timeIntervalSince1970: 1_000_000)
     let chain: [GeminiModel] = [.hydrogen, .flash38, .flash37]
 
     cooldowns.mark(.hydrogen, apiKey: "key", for: 600, now: now)
-    XCTAssertEqual(cooldowns.usable(chain, apiKey: "key", now: now), [.flash38, .flash37])
+    XCTAssertEqual(try cooldowns.modelsToTry(chain, apiKey: "key", now: now), [.flash38, .flash37])
     // Quota belongs to the key, so another key still starts at the top.
-    XCTAssertEqual(cooldowns.usable(chain, apiKey: "other", now: now), chain)
+    XCTAssertEqual(try cooldowns.modelsToTry(chain, apiKey: "other", now: now), chain)
     XCTAssertEqual(
-      cooldowns.usable(chain, apiKey: "key", now: now.addingTimeInterval(601)), chain)
+      try cooldowns.modelsToTry(chain, apiKey: "key", now: now.addingTimeInterval(601)), chain)
 
     cooldowns.mark(.flash38, apiKey: "key", for: 600, now: now)
     cooldowns.mark(.flash37, apiKey: "key", for: 600, now: now)
-    XCTAssertEqual(cooldowns.usable(chain, apiKey: "key", now: now), chain)
+    XCTAssertEqual(try cooldowns.modelsToTry(chain, apiKey: "key", now: now), chain)
   }
 
   func testCooldownLengthDependsOnTheRefusal() {
     XCTAssertEqual(
       GeminiModelCooldowns.cooldown(forStatus: 429, responseBody: "Resource exhausted"), 600)
+    // 11:45 PM PDT on the night before the clocks fall back.
+    let now = Date(timeIntervalSince1970: 1_793_515_500)
     XCTAssertEqual(
       GeminiModelCooldowns.cooldown(
-        forStatus: 429, responseBody: "quotaId: GenerateRequestsPerDayPerProjectPerModel"),
-      3600)
+        forStatus: 429, responseBody: "quotaId: GenerateRequestsPerDayPerProjectPerModel",
+        now: now),
+      900)
     XCTAssertEqual(GeminiModelCooldowns.cooldown(forStatus: 503, responseBody: ""), 600)
     XCTAssertNil(GeminiModelCooldowns.cooldown(forStatus: 400, responseBody: ""))
     XCTAssertNil(GeminiModelCooldowns.cooldown(forStatus: 500, responseBody: ""))
+  }
+
+  func testDailyQuotaSkipsExhaustedModelsEvenWhenAlternativesAreCooling() throws {
+    let cooldowns = GeminiModelCooldowns()
+    let now = Date(timeIntervalSince1970: 1_000_000)
+    let chain: [GeminiModel] = [.hydrogen, .flash38]
+
+    cooldowns.mark(.hydrogen, apiKey: "key", for: 1800, now: now, isDailyQuota: true)
+    cooldowns.mark(.flash38, apiKey: "key", for: 300, now: now)
+    XCTAssertEqual(try cooldowns.modelsToTry(chain, apiKey: "key", now: now), [.flash38])
+
+    cooldowns.mark(.flash38, apiKey: "key", for: 1800, now: now, isDailyQuota: true)
+    XCTAssertThrowsError(try cooldowns.modelsToTry(chain, apiKey: "key", now: now)) { error in
+      XCTAssertEqual((error as? GeminiDailyQuotaError)?.retryAt, now.addingTimeInterval(1800))
+    }
+    XCTAssertEqual(
+      try cooldowns.modelsToTry(chain, apiKey: "key", now: now.addingTimeInterval(1800)), chain)
   }
 
   func testFallsBackInRequestedOrderAndStopsOnSuccess() async throws {

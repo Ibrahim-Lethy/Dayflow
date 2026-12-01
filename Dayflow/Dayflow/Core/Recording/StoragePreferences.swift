@@ -4,10 +4,18 @@ enum StoragePreferences {
   private static let defaults = UserDefaults.standard
 
   private static let recordingsKey = "storageLimitRecordingsBytes"
+  private static let trimProcessedKey = "trimProcessedRecordingsAfterTwoDays"
   private static let timelapsesKey = "storageLimitTimelapsesBytes"
 
   private static let defaultRecordings: Int64 = 10_000_000_000  // 10 GB
   private static let defaultTimelapses: Int64 = 10_000_000_000  // 10 GB
+
+  static let processedRecordingRetention: TimeInterval = 48 * 3600
+
+  static var trimsProcessedRecordings: Bool {
+    get { defaults.bool(forKey: trimProcessedKey) }
+    set { defaults.set(newValue, forKey: trimProcessedKey) }
+  }
 
   static var recordingsLimitBytes: Int64 {
     get {

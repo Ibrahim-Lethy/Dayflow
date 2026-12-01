@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsStorageTabView: View {
   @ObservedObject var viewModel: StorageSettingsViewModel
+  @State private var confirmsProcessedRecordingCleanup = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
@@ -186,9 +187,36 @@ struct SettingsStorageTabView: View {
           size: viewModel.timelapseUsageBytes,
           limitIndex: viewModel.timelapsesLimitIndex,
           limitBytes: viewModel.timelapsesLimitBytes,
-          action: viewModel.openTimelapseFolder,
-          showsDivider: false
+          action: viewModel.openTimelapseFolder
         )
+
+        SettingsRow(
+          label: String(localized: "Keep processed recordings for two days"),
+          subtitle: String(localized: "Free space after processing. Timeline entries and saved timelapses stay available."),
+          showsDivider: false
+        ) {
+          SettingsToggle(isOn: Binding(
+            get: { viewModel.trimsProcessedRecordings },
+            set: { enabled in
+              if enabled {
+                confirmsProcessedRecordingCleanup = true
+              } else {
+                viewModel.setTrimsProcessedRecordings(false)
+              }
+            }
+          ))
+          .confirmationDialog(
+            "Delete processed recordings older than two days?",
+            isPresented: $confirmsProcessedRecordingCleanup,
+            titleVisibility: .visible
+          ) {
+            Button("Enable cleanup", role: .destructive) {
+              viewModel.setTrimsProcessedRecordings(true)
+            }
+          } message: {
+            Text("Older processed screenshots are permanently deleted, so some past entries will lose recording playback. Failed and pending recordings are still subject to the recording cap.")
+          }
+        }
 
         Text(viewModel.storageFooterText())
           .font(.custom("Figtree", size: 12))
