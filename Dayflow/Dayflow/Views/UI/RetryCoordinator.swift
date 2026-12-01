@@ -96,6 +96,30 @@ final class RetryCoordinator: ObservableObject {
     }
   }
 
+  func startRetry(batchId: Int64, onFinished: @escaping (Result<Void, Error>) -> Void) {
+    guard !isRunning else { return }
+    isRunning = true
+    activeBatchId = batchId
+    statuses[batchId] = .running(step: .transcribing)
+    startDotTimerIfNeeded()
+    AnalysisManager.shared.setManualRetryRunning(true)
+    AnalysisManager.shared.reprocessBatch(
+      batchId, onlyIfEligible: true,
+      stepHandler: { [weak self] step in self?.statuses[batchId] = .running(step: step) }
+    ) { [weak self] result in
+      if let self {
+        switch result {
+        case .success: self.statuses[batchId] = .done
+        case .failure: self.statuses[batchId] = .failed
+        }
+        self.finishRun()
+      } else {
+        AnalysisManager.shared.setManualRetryRunning(false)
+      }
+      onFinished(result)
+    }
+  }
+
   func reset() {
     statuses = [:]
     activeBatchId = nil
