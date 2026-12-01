@@ -5,6 +5,9 @@ import SwiftUI
 class ProviderSetupState: ObservableObject {
   @Published var steps: [SetupStep] = []
   @Published var currentStepIndex: Int = 0
+  /// The furthest step the user has reached. The sidebar only lets them jump back to steps up to
+  /// this one, so they can't skip ahead past a test that hasn't passed.
+  @Published private(set) var furthestStepIndex: Int = 0
   @Published var apiKey: String = ""
   @Published private(set) var hasStoredGeminiAPIKey = false
   @Published var geminiAPIKeySaveError: String?
@@ -34,7 +37,7 @@ class ProviderSetupState: ObservableObject {
 
   var lastSavedGeminiModel: GeminiModel
   var hasStartedCLICheck = false
-  private(set) var configuredProviderID: LLMProviderID?
+  @Published private(set) var configuredProviderID: LLMProviderID?
 
   init() {
     let defaults = UserDefaults.standard
@@ -72,25 +75,25 @@ class ProviderSetupState: ObservableObject {
   var currentStep: SetupStep {
     guard currentStepIndex < steps.count else {
       return SetupStep(
-        id: "fallback", title: "Setup", contentType: .information("Complete", "Setup is complete"))
+        id: "fallback", title: String(localized: "Setup"),
+        contentType: .information(
+          String(localized: "Complete"), String(localized: "Setup is complete")))
     }
     return steps[currentStepIndex]
   }
 
   var canContinue: Bool {
     switch currentStep.contentType {
-    case .apiKeyInput:
-      let cleanedKey = apiKey.components(separatedBy: .whitespacesAndNewlines).joined()
-      return cleanedKey.count > 20 || (cleanedKey.isEmpty && hasStoredGeminiAPIKey)
     case .cliDetection:
       return isSelectedCLIToolReady
+    case .geminiKeySetup:
+      return testSuccessful
     case .information(_, _):
       if currentStep.id == "verify" || currentStep.id == "test" {
         return testSuccessful
       }
       return true
-    case .terminalCommand(_), .modelDownload(_), .localChoice, .localModelInstall,
-      .apiKeyInstructions:
+    case .terminalCommand(_), .modelDownload(_), .localChoice, .localModelInstall:
       return true
     }
   }
@@ -101,66 +104,39 @@ class ProviderSetupState: ObservableObject {
 
   func configureSteps(for provider: LLMProviderID) {
     configuredProviderID = provider
+    currentStepIndex = 0
+    furthestStepIndex = 0
     switch provider {
     case .local:
       steps = [
         SetupStep(
           id: "intro",
-          title: "Before you begin",
+          title: String(localized: "Before you begin"),
           contentType: .information(
-            "For experienced users",
-            "This path is recommended only if you're comfortable running LLMs locally and debugging technical issues. If terms like vLLM or API endpoint don't ring a bell, we recommend going back and picking ChatGPT, Claude, or Gemini. It's non-technical and takes about 30 seconds.\n\nFor local mode, Dayflow recommends Qwen3-VL 4B as the core vision-language model (Qwen2.5-VL 3B remains available if you need a smaller download)."
+            String(localized: "For experienced users"),
+            String(
+              localized:
+                "This path is recommended only if you're comfortable running LLMs locally and debugging technical issues. If terms like vLLM or API endpoint don't ring a bell, we recommend going back and picking ChatGPT, Claude, or Gemini. It's non-technical and takes about 30 seconds.\n\nFor local mode, Dayflow recommends Qwen3-VL 4B as the core vision-language model (Qwen2.5-VL 3B remains available if you need a smaller download)."
+            )
           )
         ),
-        SetupStep(id: "choose", title: "Choose engine", contentType: .localChoice),
-        SetupStep(id: "model", title: "Install model", contentType: .localModelInstall),
         SetupStep(
-          id: "test", title: "Test connection",
+          id: "choose", title: String(localized: "Choose engine"), contentType: .localChoice),
+        SetupStep(
+          id: "model", title: String(localized: "Install model"), contentType: .localModelInstall),
+        SetupStep(
+          id: "test", title: String(localized: "Test connection"),
           contentType: .information(
-            "Test Connection",
-            "Click the button below to verify your local server responds to a simple chat completion."
+            String(localized: "Test Connection"),
+            String(
+              localized:
+                "Click the button below to verify your local server responds to a simple chat completion."
+            )
           )),
-        SetupStep(
-          id: "complete", title: "Complete",
-          contentType: .information(
-            "All set!", "Local AI is configured and ready to use with Dayflow.")),
       ]
     case .chatGPT, .claude:
-      let isClaude = provider == .claude
-      preferredCLITool = isClaude ? .claude : .codex
-      let providerName = isClaude ? "Claude" : "ChatGPT"
-      let cliName = isClaude ? "Claude Code" : "Codex CLI"
-      steps = [
-        SetupStep(
-          id: "intro",
-          title: "Before you begin",
-          contentType: .information(
-            "Install \(cliName)",
-            "Dayflow uses \(cliName) through your existing \(providerName) subscription. Install it and sign in on this Mac, then we'll verify the connection."
-          )
-        ),
-        SetupStep(
-          id: "detect",
-          title: "Check installations",
-          contentType: .cliDetection
-        ),
-        SetupStep(
-          id: "test",
-          title: "Test connection",
-          contentType: .information(
-            "Test Connection",
-            "Run a quick test to verify your CLI is working and signed in."
-          )
-        ),
-        SetupStep(
-          id: "complete",
-          title: "Complete",
-          contentType: .information(
-            "All set!",
-            "\(providerName) is configured and ready to use with Dayflow."
-          )
-        ),
-      ]
+      preferredCLITool = provider == .claude ? .claude : .codex
+      steps = chatCLISteps(for: provider)
       codexCLIStatus = .unknown
       claudeCLIStatus = .unknown
       codexCLIReport = nil
@@ -171,25 +147,23 @@ class ProviderSetupState: ObservableObject {
       steps = [
         SetupStep(
           id: "intro",
-          title: "Configure endpoint",
+          title: String(localized: "Configure endpoint"),
           contentType: .information(
-            "Connect an OpenAI-compatible endpoint",
-            "Use OpenRouter or another endpoint that supports OpenAI Chat Completions with image input. The connection test sends one image and may incur a small provider charge."
+            String(localized: "Connect an OpenAI-compatible endpoint"),
+            String(
+              localized:
+                "Use OpenRouter or another endpoint that supports OpenAI Chat Completions with image input. The connection test sends one image and may incur a small provider charge."
+            )
           )
         ),
         SetupStep(
           id: "test",
-          title: "Test connection",
+          title: String(localized: "Test connection"),
           contentType: .information(
-            "Test Connection",
-            "Enter the endpoint, model, and API key, then verify a multimodal response."
-          )
-        ),
-        SetupStep(
-          id: "complete",
-          title: "Complete",
-          contentType: .information(
-            "All set!", "Your OpenAI-compatible provider is ready to use with Dayflow."
+            String(localized: "Test Connection"),
+            String(
+              localized:
+                "Enter the endpoint, model, and API key, then verify a multimodal response.")
           )
         ),
       ]
@@ -198,29 +172,81 @@ class ProviderSetupState: ObservableObject {
         KeychainManager.shared.retrieve(for: "gemini")?
         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       hasStoredGeminiAPIKey = !storedGeminiKey.isEmpty
+      // One screen: where to get a key, the key field, and a check that runs on its own once a
+      // key is pasted. The check only asks Google whether the key is valid, so it takes well
+      // under a second.
       steps = [
         SetupStep(
-          id: "getkey", title: "Get API key",
-          contentType: .apiKeyInstructions),
-        SetupStep(
-          id: "enterkey", title: "Enter API key",
-          contentType: .apiKeyInput),
-        SetupStep(
-          id: "verify", title: "Test connection",
-          contentType: .information(
-            "Test Connection", "Click the button below to verify your API key works with Gemini")),
-        SetupStep(
-          id: "complete", title: "Complete",
-          contentType: .information(
-            "All set!", "Gemini is now configured and ready to use with Dayflow.")),
+          id: "verify", title: String(localized: "Add API key"),
+          contentType: .geminiKeySetup)
       ]
     }
+  }
+
+  private func chatCLISteps(for provider: LLMProviderID) -> [SetupStep] {
+    let isClaude = provider == .claude
+    let providerName = isClaude ? "Claude" : "ChatGPT"
+    let cliName = isClaude ? "Claude Code" : "Codex CLI"
+    return [
+      SetupStep(
+        id: "intro",
+        title: String(localized: "Before you begin"),
+        contentType: .information(
+          "",
+          String(
+            localized:
+              "Dayflow uses \(cliName) through your existing \(providerName) subscription. Install it and sign in on this Mac, then we'll verify the connection."
+          )
+        )
+      ),
+      SetupStep(
+        id: "detect",
+        title: String(localized: "Check installations"),
+        contentType: .cliDetection
+      ),
+      SetupStep(
+        id: "test",
+        title: String(localized: "Test connection"),
+        contentType: .information(
+          String(localized: "Test Connection"),
+          String(localized: "Run a quick test to verify your CLI is working and signed in.")
+        )
+      ),
+    ]
+  }
+
+  /// Swap the active chat-CLI provider mid-flow (e.g. user picked ChatGPT but selects
+  /// Claude on the detection step). Rewrites the step copy in place without resetting
+  /// detection results or the user's position in the flow.
+  private func switchChatCLIProvider(to provider: LLMProviderID) {
+    guard configuredProviderID == .chatGPT || configuredProviderID == .claude,
+      provider == .chatGPT || provider == .claude,
+      provider != configuredProviderID
+    else { return }
+    configuredProviderID = provider
+    let refreshedSteps = chatCLISteps(for: provider)
+    for (index, refreshed) in refreshedSteps.enumerated() where index < steps.count {
+      var step = refreshed
+      if steps[index].isCompleted {
+        step.markCompleted()
+      }
+      steps[index] = step
+    }
+    // The connection test targets the selected CLI, so a switch invalidates it
+    hasTestedConnection = false
+    testSuccessful = false
   }
 
   func goNext() {
     if currentStepIndex < steps.count - 1 {
       currentStepIndex += 1
+      furthestStepIndex = max(furthestStepIndex, currentStepIndex)
     }
+  }
+
+  func isStepReachable(_ stepId: String) -> Bool {
+    guard let index = steps.firstIndex(where: { $0.id == stepId }) else { return false }
+    return index <= furthestStepIndex
   }
 
   func goBack() {
@@ -230,15 +256,16 @@ class ProviderSetupState: ObservableObject {
   }
 
   func navigateToStep(_ stepId: String) {
-    if let index = steps.firstIndex(where: { $0.id == stepId }) {
-      // Reset test state when navigating to test step
-      if stepId == "verify" || stepId == "test" {
-        hasTestedConnection = false
-        testSuccessful = false
-      }
-      // Allow free navigation between all steps
-      currentStepIndex = index
+    // Only steps the user has already reached; later ones open through Next.
+    guard let index = steps.firstIndex(where: { $0.id == stepId }), index <= furthestStepIndex,
+      index != currentStepIndex
+    else { return }
+    // Reset test state when navigating to test step
+    if stepId == "verify" || stepId == "test" {
+      hasTestedConnection = false
+      testSuccessful = false
     }
+    currentStepIndex = index
   }
 
   func markCurrentStepCompleted() {
@@ -306,6 +333,16 @@ class ProviderSetupState: ObservableObject {
     }
   }
 
+  /// Called when Dayflow comes back to the front on the detection step. Only checks while the
+  /// chosen CLI is still missing, and not while Dayflow is installing Claude itself.
+  @MainActor
+  func recheckCLIsAfterReturningToDayflow() {
+    guard hasStartedCLICheck, !isCheckingCLIStatus, !isSelectedCLIToolReady,
+      ClaudeInstaller.shared.state != .installing
+    else { return }
+    refreshCLIStatuses(source: "app_became_active")
+  }
+
   @MainActor
   func runDebugCommand() {
     guard !debugCommandInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -339,26 +376,22 @@ class ProviderSetupState: ObservableObject {
   }
 
   func selectPreferredCLITool(_ tool: CLITool) {
-    if let fixedTool = fixedCLITool, tool != fixedTool { return }
-    guard isToolAvailable(tool) else { return }
+    guard preferredCLITool != tool else { return }
     preferredCLITool = tool
+    switchChatCLIProvider(to: tool == .claude ? .claude : .chatGPT)
     captureChatCLIToolSelected(tool)
   }
 
   func ensurePreferredCLIToolIsValid() {
-    if let fixedCLITool {
-      preferredCLITool = fixedCLITool
-      return
-    }
-    if let current = preferredCLITool, isToolAvailable(current) {
+    // Keep an explicit selection even if that CLI isn't installed yet — the
+    // Next button stays disabled until it's detected.
+    if preferredCLITool != nil {
       return
     }
     if isToolAvailable(.codex) {
       preferredCLITool = .codex
     } else if isToolAvailable(.claude) {
       preferredCLITool = .claude
-    } else {
-      preferredCLITool = nil
     }
   }
 
@@ -433,17 +466,6 @@ class ProviderSetupState: ObservableObject {
     }
   }
 
-  private var fixedCLITool: CLITool? {
-    switch configuredProviderID {
-    case .chatGPT:
-      return .codex
-    case .claude:
-      return .claude
-    default:
-      return nil
-    }
-  }
-
 }
 
 struct SetupStep: Identifiable {
@@ -459,20 +481,13 @@ struct SetupStep: Identifiable {
 
 enum StepContentType {
   case terminalCommand(String)
-  case apiKeyInput
-  case apiKeyInstructions
   case modelDownload(String)
   case information(String, String)
   case localChoice
   case localModelInstall
   case cliDetection
-
-  var isApiKeyInput: Bool {
-    if case .apiKeyInput = self {
-      return true
-    }
-    return false
-  }
+  /// Gemini on one screen: where to get a key, the key field, and the key check.
+  case geminiKeySetup
 
   var informationTitle: String? {
     if case .information(let title, _) = self {

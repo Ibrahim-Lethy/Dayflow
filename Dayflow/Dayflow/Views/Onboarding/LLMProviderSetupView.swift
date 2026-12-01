@@ -5,28 +5,37 @@ import SwiftUI
 struct LLMProviderSetupView: View {
   let providerType: LLMProviderID
   let onBack: () -> Void
-  let onComplete: () -> Bool
+  /// Called with the provider that was actually configured — this can differ from
+  /// `providerType` when the user switches CLI tools on the detection step.
+  let onComplete: (LLMProviderID) -> Bool
+
+  /// The provider currently being configured. Starts as `providerType` but follows
+  /// the user's CLI tool selection (ChatGPT ↔ Claude) during setup.
+  var effectiveProviderType: LLMProviderID {
+    setupState.configuredProviderID ?? providerType
+  }
 
   var headerTitle: String {
-    switch providerType {
+    switch effectiveProviderType {
     case .local:
-      return "Use local AI"
+      return String(localized: "Use local AI")
     case .chatGPT:
-      return "Connect ChatGPT"
+      return String(localized: "Connect ChatGPT")
     case .claude:
-      return "Connect Claude"
+      return String(localized: "Connect Claude")
     case .openAICompatible:
-      return "Connect an AI endpoint"
+      return String(localized: "Connect an AI endpoint")
     case .gemini:
-      return "Gemini"
+      return String(localized: "Gemini")
     case .dayflow:
-      return "Dayflow Pro"
+      return String(localized: "Dayflow Pro")
     }
   }
 
-  // Layout constants
-  let sidebarWidth: CGFloat = 250
-  let fixedOffset: CGFloat = 50
+  // Layout constants (Figma "Edits after first implementation" LLM1–LLM4)
+  let sidebarWidth: CGFloat = 190
+  let fixedOffset: CGFloat = 42
+  let contentGap: CGFloat = 76
 
   @StateObject var setupState = ProviderSetupState()
   @State var sidebarOpacity: Double = 0
@@ -35,25 +44,24 @@ struct LLMProviderSetupView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       // Header with Back button and Title on same line
-      HStack(alignment: .center, spacing: 0) {
+      HStack(alignment: .center, spacing: contentGap) {
         // Back button container matching sidebar width
         HStack {
           Button(action: handleBack) {
-            HStack(spacing: 12) {
+            HStack(spacing: 8) {
               Image(systemName: "chevron.left")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.black.opacity(0.7))
-                .frame(width: 20, alignment: .center)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundColor(Color(hex: "634342"))
+                .frame(width: 20, height: 20, alignment: .center)
 
               Text("Back")
-                .font(.custom("Figtree", size: 15))
+                .font(.custom("Figtree", size: 16))
                 .fontWeight(.medium)
-                .foregroundColor(.black.opacity(0.7))
+                .foregroundColor(Color(hex: "634342"))
             }
           }
           .buttonStyle(DayflowPressScaleButtonStyle(pressedScale: 0.97))
-          // Position where sidebar items start: 20 + 16 = 36px
-          .padding(.leading, 36)  // Align with sidebar item structure
+          .padding(.leading, 7)
           .pointingHandCursor()
 
           Spacer()
@@ -63,27 +71,30 @@ struct LLMProviderSetupView: View {
         // Title in the content area
         HStack {
           Text(headerTitle)
-            .font(.custom("Figtree", size: 32))
+            .font(.custom("Figtree", size: 28))
             .fontWeight(.semibold)
-            .foregroundColor(.black.opacity(0.9))
+            .foregroundColor(Color(hex: "333333"))
 
           Spacer()
         }
-        .padding(.leading, 40)  // Gap between sidebar and content
       }
       .padding(.leading, fixedOffset)
-      .padding(.top, fixedOffset / 2)
-      .padding(.bottom, 20)
+      .padding(.top, 30)
+      .padding(.bottom, 24)
 
       // Main content area with sidebar and content
-      HStack(alignment: .top, spacing: 40) {
+      HStack(alignment: .top, spacing: contentGap) {
         // Sidebar - fixed width 250px
         VStack(alignment: .leading, spacing: 0) {
-          SetupSidebarView(
-            steps: setupState.steps,
-            currentStepId: setupState.currentStep.id,
-            onStepSelected: { setupState.navigateToStep($0) }
-          )
+          // A single step needs no list of steps.
+          if setupState.steps.count > 1 {
+            SetupSidebarView(
+              steps: setupState.steps,
+              currentStepId: setupState.currentStep.id,
+              onStepSelected: { setupState.navigateToStep($0) },
+              isStepReachable: { setupState.isStepReachable($0) }
+            )
+          }
           Spacer()
         }
         .frame(width: sidebarWidth)
@@ -92,17 +103,26 @@ struct LLMProviderSetupView: View {
         // Content area - wrapped in VStack to match sidebar alignment
         VStack(alignment: .leading, spacing: 0) {
           currentStepContent
-            .frame(maxWidth: 500, alignment: .leading)
+            .frame(maxWidth: 638, alignment: .leading)
           Spacer()
         }
         .opacity(contentOpacity)
         .textSelection(.enabled)
       }
       .padding(.leading, fixedOffset)
+      // Same right margin as the Next button, so cards never touch the window edge.
+      .padding(.trailing, 40)
 
       Spacer()  // Push everything to top
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+    // Next / Complete setup always pinned to the bottom-right corner
+    .overlay(alignment: .bottomTrailing) {
+      nextButton
+        .padding(.trailing, 40)
+        .padding(.bottom, 38)
+        .opacity(contentOpacity)
+    }
     .onAppear {
       setupState.configureSteps(for: providerType)
       animateAppearance()
@@ -123,17 +143,15 @@ struct LLMProviderSetupView: View {
         setupState.saveErrorMessage = nil
       }
     } message: {
-      Text(setupState.saveErrorMessage ?? "Please try again.")
+      Text(setupState.saveErrorMessage ?? String(localized: "Please try again."))
     }
   }
 
   var nextButtonText: String {
-    if let title = setupState.currentStep.contentType.informationTitle {
-      if (title == "Testing" || title == "Test Connection") && !setupState.testSuccessful {
-        return "Test Required"
-      }
+    if ["verify", "test"].contains(setupState.currentStep.id) && !setupState.testSuccessful {
+      return String(localized: "Test Required")
     }
-    return "Next"
+    return String(localized: "Next")
   }
 
   @ViewBuilder
@@ -142,37 +160,42 @@ struct LLMProviderSetupView: View {
       DayflowSurfaceButton(
         action: completeSetup,
         content: {
-          HStack(spacing: 8) {
-            Image(systemName: "checkmark.circle.fill").font(.system(size: 14))
-            Text("Complete Setup").font(.custom("Figtree", size: 14)).fontWeight(.semibold)
-          }
+          Text("Complete setup").font(.custom("Figtree", size: 16)).fontWeight(.medium)
         },
-        background: Color(red: 0.25, green: 0.17, blue: 0),
+        background: Color(hex: "FF9F6F"),
         foreground: .white,
-        borderColor: .clear,
-        cornerRadius: 8,
-        horizontalPadding: 24,
-        verticalPadding: 12,
-        showOverlayStroke: true
+        borderColor: Color(hex: "F4C8B1"),
+        cornerRadius: 200,
+        horizontalPadding: 40,
+        verticalPadding: 16,
+        showOverlayStroke: false,
+        innerGlowColor: Color(hex: "FFDCCB").opacity(0.9)
       )
+      .disabled(!setupState.canContinue)
+      .opacity(!setupState.canContinue ? 0.5 : 1.0)
     } else {
       DayflowSurfaceButton(
         action: handleContinue,
         content: {
-          HStack(spacing: 6) {
-            Text(nextButtonText).font(.custom("Figtree", size: 14)).fontWeight(.semibold)
-            if nextButtonText == "Next" {
-              Image(systemName: "chevron.right").font(.system(size: 12, weight: .medium))
+          HStack(spacing: 4) {
+            Text(nextButtonText).font(.custom("Figtree", size: 16)).fontWeight(.medium)
+            if !["verify", "test"].contains(setupState.currentStep.id) || setupState.testSuccessful
+            {
+              Image(systemName: "chevron.right")
+                .font(.system(size: 15, weight: .medium))
+                .frame(width: 20, height: 20)
             }
           }
+          .padding(.leading, 6)
         },
-        background: Color(red: 0.25, green: 0.17, blue: 0),
+        background: Color(hex: "FF9F6F"),
         foreground: .white,
-        borderColor: .clear,
-        cornerRadius: 8,
-        horizontalPadding: 24,
-        verticalPadding: 12,
-        showOverlayStroke: true
+        borderColor: Color(hex: "F4C8B1"),
+        cornerRadius: 200,
+        horizontalPadding: 40,
+        verticalPadding: 16,
+        showOverlayStroke: false,
+        innerGlowColor: Color(hex: "FFDCCB").opacity(0.9)
       )
       .disabled(!setupState.canContinue)
       .opacity(!setupState.canContinue ? 0.5 : 1.0)
@@ -190,12 +213,12 @@ struct LLMProviderSetupView: View {
           Text("Choose your local AI engine")
             .font(.custom("Figtree", size: 24))
             .fontWeight(.semibold)
-            .foregroundColor(.black.opacity(0.9))
+            .foregroundColor(Color(hex: "333333"))
           Text(
             "For local use, LM Studio is the most reliable; Ollama has a known thinking bug in onboarding (can't turn thinking off) and performance is unreliable."
           )
           .font(.custom("Figtree", size: 14))
-          .foregroundColor(.black.opacity(0.6))
+          .foregroundColor(Color(hex: "333333"))
         }
         HStack(alignment: .center, spacing: 12) {
           DayflowSurfaceButton(
@@ -224,43 +247,40 @@ struct LLMProviderSetupView: View {
                 .font(.custom("Figtree", size: 14))
                 .fontWeight(.semibold)
             },
-            background: Color(red: 0.25, green: 0.17, blue: 0),
+            background: Color(hex: "FF9F6F"),
             foreground: .white,
-            borderColor: .clear,
-            cornerRadius: 8,
-            showOverlayStroke: true
+            borderColor: Color(hex: "F4C8B1"),
+            cornerRadius: 200,
+            showOverlayStroke: false,
+            innerGlowColor: Color(hex: "FFDCCB").opacity(0.9)
           )
         }
         Text(
           "Already have a local server? Make sure it’s OpenAI-compatible. You can set a custom base URL in the next step."
         )
         .font(.custom("Figtree", size: 13))
-        .foregroundColor(.black.opacity(0.6))
-        HStack {
-          Spacer()
-          nextButton
-        }
+        .foregroundColor(Color(hex: "333333"))
       }
     case .localModelInstall:
       VStack(alignment: .leading, spacing: 16) {
         Text("Install Qwen3-VL 4B")
           .font(.custom("Figtree", size: 24))
           .fontWeight(.semibold)
-          .foregroundColor(.black.opacity(0.9))
+          .foregroundColor(Color(hex: "333333"))
         if setupState.localEngine == .ollama {
           Text("After installing Ollama, run this in your terminal to download the model (≈5GB):")
             .font(.custom("Figtree", size: 14))
-            .foregroundColor(.black.opacity(0.6))
+            .foregroundColor(Color(hex: "333333"))
           TerminalCommandView(
-            title: "Run this command:",
-            subtitle: "Downloads Qwen3 Vision 4B for Ollama",
+            title: String(localized: "Run this command:"),
+            subtitle: String(localized: "Downloads Qwen3 Vision 4B for Ollama"),
             command: "ollama pull qwen3-vl:4b"
           )
         } else if setupState.localEngine == .lmstudio {
           VStack(alignment: .leading, spacing: 16) {
             Text("After installing LM Studio, download the recommended model:")
               .font(.custom("Figtree", size: 14))
-              .foregroundColor(.black.opacity(0.6))
+              .foregroundColor(Color(hex: "333333"))
 
             DayflowSurfaceButton(
               action: openLMStudioModelDownload,
@@ -271,25 +291,26 @@ struct LLMProviderSetupView: View {
                     .fontWeight(.semibold)
                 }
               },
-              background: Color(red: 0.25, green: 0.17, blue: 0),
+              background: Color(hex: "FF9F6F"),
               foreground: .white,
-              borderColor: .clear,
-              cornerRadius: 8,
+              borderColor: Color(hex: "F4C8B1"),
+              cornerRadius: 200,
               horizontalPadding: 24,
               verticalPadding: 12,
-              showOverlayStroke: true
+              showOverlayStroke: false,
+              innerGlowColor: Color(hex: "FFDCCB").opacity(0.9)
             )
 
             VStack(alignment: .leading, spacing: 6) {
               Text("This will open LM Studio and prompt you to download the model (≈3GB).")
                 .font(.custom("Figtree", size: 13))
-                .foregroundColor(.black.opacity(0.65))
+                .foregroundColor(Color(hex: "333333"))
 
               Text(
                 "Once downloaded, turn on 'Local Server' in LM Studio (default http://localhost:1234)"
               )
               .font(.custom("Figtree", size: 13))
-              .foregroundColor(.black.opacity(0.65))
+              .foregroundColor(Color(hex: "333333"))
             }
             .padding(.top, 4)
 
@@ -298,13 +319,13 @@ struct LLMProviderSetupView: View {
               Text("Manual setup:")
                 .font(.custom("Figtree", size: 12))
                 .fontWeight(.semibold)
-                .foregroundColor(.black.opacity(0.5))
+                .foregroundColor(Color(hex: "727272"))
               Text("1. Open LM Studio → Models tab")
                 .font(.custom("Figtree", size: 12))
-                .foregroundColor(.black.opacity(0.45))
+                .foregroundColor(Color(hex: "727272"))
               Text("2. Search for 'Qwen3-VL-4B' and install the Instruct variant")
                 .font(.custom("Figtree", size: 12))
-                .foregroundColor(.black.opacity(0.45))
+                .foregroundColor(Color(hex: "727272"))
             }
             .padding(.top, 8)
           }
@@ -313,99 +334,44 @@ struct LLMProviderSetupView: View {
             Text("Use any OpenAI-compatible VLM")
               .font(.custom("Figtree", size: 16))
               .fontWeight(.semibold)
-              .foregroundColor(.black.opacity(0.85))
+              .foregroundColor(Color(hex: "333333"))
             Text(
               "Make sure your server exposes the OpenAI Chat Completions API and has Qwen3-VL 4B (or Qwen2.5-VL 3B if you need the legacy model) installed."
             )
             .font(.custom("Figtree", size: 14))
-            .foregroundColor(.black.opacity(0.75))
+            .foregroundColor(Color(hex: "333333"))
           }
-        }
-        HStack {
-          Spacer()
-          nextButton
         }
       }
     case .terminalCommand(let command):
       VStack(alignment: .leading, spacing: 24) {
         TerminalCommandView(
-          title: "Terminal command:",
-          subtitle: "Copy the code below and try running it in your terminal",
+          title: String(localized: "Terminal command:"),
+          subtitle: String(localized: "Copy the code below and try running it in your terminal"),
           command: command
         )
 
-        HStack {
-          Spacer()
-          nextButton
-        }
       }
 
-    case .apiKeyInput:
-      VStack(alignment: .leading, spacing: 24) {
-        APIKeyInputView(
-          apiKey: $setupState.apiKey,
-          title: "Enter your API key:",
-          subtitle: "Paste your Gemini API key below",
-          placeholder: "AQ...",
-          onValidate: { key in
-            key.components(separatedBy: .whitespacesAndNewlines).joined().count > 10
-          }
-        )
-        .onChange(of: setupState.apiKey) { _, _ in
-          setupState.clearGeminiAPIKeySaveError()
-          setupState.hasTestedConnection = false
-          setupState.testSuccessful = false
-        }
-
-        if let message = setupState.geminiAPIKeySaveError {
-          HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-              .font(.system(size: 12))
-              .foregroundColor(Color(hex: "E91515"))
-
-            Text(message)
-              .font(.custom("Figtree", size: 13))
-              .foregroundColor(Color(hex: "E91515"))
-          }
-          .padding(.horizontal, 16)
-          .padding(.vertical, 10)
-          .background(
-            RoundedRectangle(cornerRadius: 4)
-              .fill(Color(hex: "E91515").opacity(0.1))
-          )
-          .overlay(
-            RoundedRectangle(cornerRadius: 4)
-              .stroke(Color(hex: "E91515").opacity(0.3), lineWidth: 1)
+    case .geminiKeySetup:
+      ScrollView(.vertical, showsIndicators: true) {
+        VStack(alignment: .leading, spacing: 28) {
+          geminiKeyInstructions
+          geminiKeyInput
+          TestConnectionView(
+            apiKey: setupState.apiKey,
+            model: setupState.geminiModel,
+            onTestComplete: { success in
+              setupState.hasTestedConnection = true
+              setupState.testSuccessful = success
+            },
+            checksAutomatically: true
           )
         }
-
-        VStack(alignment: .leading, spacing: 12) {
-          Text(
-            "Choose your Gemini model. We recommend 3.5 Flash, with 3.1 Flash-Lite available as a fallback."
-          )
-          .font(.custom("Figtree", size: 16))
-          .fontWeight(.semibold)
-          .foregroundColor(.black.opacity(0.85))
-
-          Picker("Gemini model", selection: $setupState.geminiModel) {
-            ForEach(GeminiModel.allCases, id: \.self) { model in
-              Text(model.shortLabel).tag(model)
-            }
-          }
-          .pickerStyle(.segmented)
-
-          Text(GeminiModelPreference(primary: setupState.geminiModel).fallbackSummary)
-            .font(.custom("Figtree", size: 13))
-            .foregroundColor(.black.opacity(0.55))
-        }
-        .onChange(of: setupState.geminiModel) {
-          setupState.persistGeminiModelSelection(source: "onboarding_picker")
-        }
-
-        HStack {
-          Spacer()
-          nextButton
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.trailing, 6)
+        // Room above the pinned Next button.
+        .padding(.bottom, 90)
       }
 
     case .modelDownload(let command):
@@ -414,50 +380,52 @@ struct LLMProviderSetupView: View {
           Text("Download the AI model")
             .font(.custom("Figtree", size: 24))
             .fontWeight(.semibold)
-            .foregroundColor(.black.opacity(0.9))
+            .foregroundColor(Color(hex: "333333"))
 
           Text("This model enables Dayflow to understand what's on your screen")
             .font(.custom("Figtree", size: 14))
-            .foregroundColor(.black.opacity(0.6))
+            .foregroundColor(Color(hex: "333333"))
         }
 
         TerminalCommandView(
-          title: "Run this command:",
+          title: String(localized: "Run this command:"),
           subtitle:
-            "This will download the \(LocalModelPreset.qwen3VL4B.displayName) model (about 5GB)",
+            String(
+              localized:
+                "This will download the \(LocalModelPreset.qwen3VL4B.displayName) model (about 5GB)"
+            ),
           command: command
         )
 
-        HStack {
-          Spacer()
-          nextButton
-        }
       }
 
     case .information(let title, let description):
       VStack(alignment: .leading, spacing: 24) {
-        VStack(alignment: .leading, spacing: 16) {
-          Text(title)
-            .font(.custom("Figtree", size: 24))
-            .fontWeight(.semibold)
-            .foregroundColor(.black.opacity(0.9))
+        VStack(alignment: .leading, spacing: 12) {
+          if !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Text(title)
+              .font(.custom("Figtree", size: 24))
+              .fontWeight(.semibold)
+              .foregroundColor(Color(hex: "333333"))
+          }
           if !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             Text(description)
-              .font(.custom("Figtree", size: 14))
-              .foregroundColor(.black.opacity(0.6))
+              .font(.custom("Figtree", size: 16))
+              .foregroundColor(Color(hex: "333333"))
               .fixedSize(horizontal: false, vertical: true)
               .multilineTextAlignment(.leading)
               .lineLimit(nil)
+              .frame(maxWidth: 500, alignment: .leading)
             // Additional guidance for the local intro step only
             if step.id == "intro" && providerType == .local {
-              (Text("Advanced users can pick any ") + Text("vision-capable").fontWeight(.bold)
-                + Text(
-                  " LLM, but we strongly recommend using Qwen3-VL 4B based on our internal benchmarks."
-                ))
-                .font(.custom("Figtree", size: 14))
-                .foregroundColor(.black.opacity(0.6))
-                .fixedSize(horizontal: false, vertical: true)
-                .multilineTextAlignment(.leading)
+              Text(
+                "Advanced users can pick any **vision-capable** LLM, but we strongly recommend using Qwen3-VL 4B based on our internal benchmarks."
+              )
+              .font(.custom("Figtree", size: 16))
+              .foregroundColor(Color(hex: "333333"))
+              .fixedSize(horizontal: false, vertical: true)
+              .multilineTextAlignment(.leading)
+              .frame(maxWidth: 500, alignment: .leading)
             }
           }
         }
@@ -465,23 +433,15 @@ struct LLMProviderSetupView: View {
         // Content area scrolls if needed; Next stays visible below
         ScrollView(.vertical, showsIndicators: true) {
           VStack(alignment: .leading, spacing: 16) {
-            if title == "Testing" || title == "Test Connection" {
-              if providerType == .gemini {
-                TestConnectionView(
-                  apiKey: setupState.apiKey,
-                  model: setupState.geminiModel,
-                  onTestComplete: { success in
-                    setupState.hasTestedConnection = true
-                    setupState.testSuccessful = success
-                  }
-                )
-              } else if providerType == .chatGPT || providerType == .claude {
+            if ["verify", "test"].contains(step.id) {
+              if providerType == .chatGPT || providerType == .claude {
                 ChatCLITestView(
                   selectedTool: setupState.preferredCLITool,
                   onTestComplete: { success in
                     setupState.hasTestedConnection = true
                     setupState.testSuccessful = success
-                  }
+                  },
+                  usesOnboardingStyle: true
                 )
               } else if providerType == .openAICompatible {
                 VStack(alignment: .leading, spacing: 12) {
@@ -505,11 +465,14 @@ struct LLMProviderSetupView: View {
                     modelId: $setupState.openAICompatibleModelID,
                     apiKey: $setupState.openAICompatibleAPIKey,
                     engine: .custom,
-                    buttonLabel: "Test endpoint",
+                    buttonLabel: String(localized: "Test endpoint"),
                     basePlaceholder: OpenAICompatibleConfiguration.openRouterBaseURL,
-                    modelPlaceholder: "openai/gpt-5.4",
+                    modelPlaceholder: "openai/gpt-5.6-sol",
                     credentialStorageDescription:
-                      "Stored safely in Keychain and sent only to this endpoint as a Bearer token.",
+                      String(
+                        localized:
+                          "Stored safely in Keychain and sent only to this endpoint as a Bearer token."
+                      ),
                     requiresMeaningfulResponse: true,
                     enforcesLocalLatencyLimit: false,
                     onTestComplete: { success in
@@ -535,7 +498,7 @@ struct LLMProviderSetupView: View {
                 VStack(alignment: .leading, spacing: 12) {
                   Text("Which tool are you using?")
                     .font(.custom("Figtree", size: 14))
-                    .foregroundColor(.black.opacity(0.65))
+                    .foregroundColor(Color(hex: "333333"))
                   Picker("Engine", selection: $setupState.localEngine) {
                     Text("LM Studio").tag(LocalEngine.lmstudio)
                     Text("Custom model").tag(LocalEngine.custom)
@@ -570,6 +533,10 @@ struct LLMProviderSetupView: View {
                   setupState.hasTestedConnection = false
                   setupState.testSuccessful = false
                 }
+
+                if !setupState.testSuccessful {
+                  finishLocalSetupLaterOption
+                }
               }
             }
           }
@@ -578,10 +545,6 @@ struct LLMProviderSetupView: View {
         }
         .frame(maxHeight: 420)
 
-        HStack {
-          Spacer()
-          nextButton
-        }
       }
 
     case .cliDetection:
@@ -594,95 +557,189 @@ struct LLMProviderSetupView: View {
         onRetry: { setupState.refreshCLIStatuses() },
         onInstall: { tool in openChatCLIInstallPage(for: tool) },
         selectedTool: setupState.preferredCLITool,
-        onSelectTool: { tool in setupState.selectPreferredCLITool(tool) },
-        nextButton: { nextButton }
+        onSelectTool: { tool in setupState.selectPreferredCLITool(tool) }
       )
       .onAppear {
         setupState.ensureCLICheckStarted()
       }
+      // People install the CLI in Terminal or a browser, then come back. Check again then, so
+      // they don't have to press Check themselves.
+      .onReceive(
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+      ) { _ in
+        setupState.recheckCLIsAfterReturningToDayflow()
+      }
+    }
+  }
 
-    case .apiKeyInstructions:
-      VStack(alignment: .leading, spacing: 24) {
-        VStack(alignment: .leading, spacing: 8) {
-          Text("Get your Gemini API key")
-            .font(.custom("Figtree", size: 24))
-            .fontWeight(.semibold)
-            .foregroundColor(.black.opacity(0.9))
+  /// The model is a multi-gigabyte download, and people who sat waiting for it often left. This
+  /// lets them finish now: Dayflow records in the meantime, holds those recordings while the
+  /// local server can't be reached, and makes the timeline once it's up.
+  var finishLocalSetupLaterOption: some View {
+    let engineName =
+      setupState.localEngine == .lmstudio
+      ? String(localized: "LM Studio") : String(localized: "your local server")
+    return VStack(alignment: .leading, spacing: 8) {
+      Text("Model still downloading?")
+        .font(.custom("Figtree", size: 14))
+        .fontWeight(.semibold)
+        .foregroundColor(Color(hex: "333333"))
+      Text(
+        "You can finish setup now. Dayflow starts recording right away and makes your timeline once \(engineName) is running with the model."
+      )
+      .font(.custom("Figtree", size: 13))
+      .foregroundColor(Color(hex: "727272"))
+      .fixedSize(horizontal: false, vertical: true)
+      Button(action: finishLocalSetupBeforeTest) {
+        Text("Finish setup and connect later")
+          .font(.custom("Figtree", size: 13))
+          .fontWeight(.semibold)
+          .foregroundColor(Color(red: 1, green: 0.42, blue: 0.02))
+          .underline()
+      }
+      .buttonStyle(.plain)
+      .pointingHandCursor()
+    }
+    .padding(.top, 8)
+  }
+
+  func finishLocalSetupBeforeTest() {
+    AnalyticsService.shared.capture(
+      "local_setup_finished_before_test",
+      [
+        "engine": setupState.localEngine.rawValue,
+        "model": setupState.localModelId,
+        "had_tested": setupState.hasTestedConnection,
+      ])
+    completeSetup(allowUntested: true)
+  }
+
+  /// Where to get a Gemini key, shown above the key field.
+  var geminiKeyInstructions: some View {
+    VStack(alignment: .leading, spacing: 24) {
+      VStack(alignment: .leading, spacing: 8) {
+        Text("Get your Gemini API key")
+          .font(.custom("Figtree", size: 24))
+          .fontWeight(.semibold)
+          .foregroundColor(Color(hex: "333333"))
+
+        Text(
+          "Gemini's free tier lets you run Dayflow for free. All you need is a Google account, no credit card required."
+        )
+        .font(.custom("Figtree", size: 14))
+        .foregroundColor(Color(hex: "333333"))
+      }
+
+      VStack(alignment: .leading, spacing: 16) {
+        HStack(alignment: .top, spacing: 12) {
+          Text("1.")
+            .font(.custom("Figtree", size: 14))
+            .foregroundColor(Color(hex: "333333"))
+            .frame(width: 20, alignment: .leading)
+
+          Button(action: openGoogleAIStudio) {
+            Text("Open Google AI Studio ")
+              .font(.custom("Figtree", size: 14))
+              .foregroundColor(Color(hex: "333333"))
+              + Text("(aistudio.google.com/apikey)")
+              .font(.custom("Figtree", size: 14))
+              .foregroundColor(Color(red: 1, green: 0.42, blue: 0.02))
+              .underline()
+          }
+          .buttonStyle(.plain)
+          .pointingHandCursor()
+        }
+
+        HStack(alignment: .top, spacing: 12) {
+          Text("2.")
+            .font(.custom("Figtree", size: 14))
+            .foregroundColor(Color(hex: "333333"))
+            .frame(width: 20, alignment: .leading)
 
           Text(
-            "allows you to run Dayflow for free. All you need is a Google account - no credit card required."
+            "Sign in with your Google account and click \"Create API key\". If it's your first time in AI Studio, accept the terms and it makes a key for you."
           )
+          .fixedSize(horizontal: false, vertical: true)
           .font(.custom("Figtree", size: 14))
-          .foregroundColor(.black.opacity(0.6))
+          .foregroundColor(Color(hex: "333333"))
         }
 
-        VStack(alignment: .leading, spacing: 16) {
-          HStack(alignment: .top, spacing: 12) {
-            Text("1.")
-              .font(.custom("Figtree", size: 14))
-              .foregroundColor(.black.opacity(0.6))
-              .frame(width: 20, alignment: .leading)
+        HStack(alignment: .top, spacing: 12) {
+          Text("3.")
+            .font(.custom("Figtree", size: 14))
+            .foregroundColor(Color(hex: "333333"))
+            .frame(width: 20, alignment: .leading)
 
-            Button(action: openGoogleAIStudio) {
-              Text("Visit Google AI Studio ")
-                .font(.custom("Figtree", size: 14))
-                .foregroundColor(.black.opacity(0.8))
-                + Text("(aistudio.google.com)")
-                .font(.custom("Figtree", size: 14))
-                .foregroundColor(Color(red: 1, green: 0.42, blue: 0.02))
-                .underline()
-            }
-            .buttonStyle(.plain)
-            .pointingHandCursor()
-          }
-
-          HStack(alignment: .top, spacing: 12) {
-            Text("2.")
-              .font(.custom("Figtree", size: 14))
-              .foregroundColor(.black.opacity(0.6))
-              .frame(width: 20, alignment: .leading)
-
-            Text("Click \"Create API key\" in the top right")
-              .font(.custom("Figtree", size: 14))
-              .foregroundColor(.black.opacity(0.8))
-          }
-
-          HStack(alignment: .top, spacing: 12) {
-            Text("3.")
-              .font(.custom("Figtree", size: 14))
-              .foregroundColor(.black.opacity(0.6))
-              .frame(width: 20, alignment: .leading)
-
-            Text("Create a new API key and copy it")
-              .font(.custom("Figtree", size: 14))
-              .foregroundColor(.black.opacity(0.8))
-          }
-        }
-        .padding(.vertical, 12)
-
-        // Buttons row with Open Google AI Studio on left, Next on right
-        HStack {
-          DayflowSurfaceButton(
-            action: openGoogleAIStudio,
-            content: {
-              HStack(spacing: 8) {
-                Image(systemName: "safari").font(.system(size: 14))
-                Text("Open Google AI Studio").font(.custom("Figtree", size: 14)).fontWeight(
-                  .semibold)
-              }
-            },
-            background: Color(red: 0.25, green: 0.17, blue: 0),
-            foreground: .white,
-            borderColor: .clear,
-            cornerRadius: 8,
-            horizontalPadding: 24,
-            verticalPadding: 12,
-            showOverlayStroke: true
-          )
-          Spacer()
-          nextButton
+          Text("Copy the key and paste it below")
+            .font(.custom("Figtree", size: 14))
+            .foregroundColor(Color(hex: "333333"))
         }
       }
+    }
+  }
+
+  var geminiKeyInput: some View {
+    VStack(alignment: .leading, spacing: 24) {
+      APIKeyInputView(
+        apiKey: $setupState.apiKey,
+        title: String(localized: "Enter your API key:"),
+        subtitle: String(localized: "Paste your Gemini API key below"),
+        placeholder: "AQ...",
+        onValidate: { key in
+          key.components(separatedBy: .whitespacesAndNewlines).joined().count > 10
+        }
+      )
+      .onChange(of: setupState.apiKey) { _, _ in
+        setupState.clearGeminiAPIKeySaveError()
+        setupState.hasTestedConnection = false
+        setupState.testSuccessful = false
+      }
+
+      if let message = setupState.geminiAPIKeySaveError {
+        HStack(spacing: 8) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .font(.system(size: 12))
+            .foregroundColor(Color(hex: "E91515"))
+
+          Text(message)
+            .font(.custom("Figtree", size: 13))
+            .foregroundColor(Color(hex: "E91515"))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(
+          RoundedRectangle(cornerRadius: 4)
+            .fill(Color(hex: "E91515").opacity(0.1))
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 4)
+            .stroke(Color(hex: "E91515").opacity(0.3), lineWidth: 1)
+        )
+      }
+
+      VStack(alignment: .leading, spacing: 12) {
+        Text(
+          "Choose your Gemini model. We recommend 4 Hydrogen, with the Flash models available as fallbacks."
+        )
+        .font(.custom("Figtree", size: 16))
+        .fontWeight(.semibold)
+        .foregroundColor(Color(hex: "333333"))
+
+        Picker("Gemini model", selection: $setupState.geminiModel) {
+          ForEach(GeminiModel.allCases, id: \.self) { model in
+            Text(model.shortLabel).tag(model)
+          }
+        }
+        .pickerStyle(.segmented)
+
+        Text(GeminiModelPreference(primary: setupState.geminiModel).fallbackSummary)
+          .font(.custom("Figtree", size: 13))
+          .foregroundColor(Color(hex: "727272"))
+      }
+      .onChange(of: setupState.geminiModel) {
+        setupState.persistGeminiModelSelection(source: "onboarding_picker")
+      }
+
     }
   }
 
@@ -704,10 +761,12 @@ struct LLMProviderSetupView: View {
   }
 
   @discardableResult
-  func saveConfiguration() -> Bool {
+  func saveConfiguration(allowUntested: Bool = false) -> Bool {
     setupState.saveErrorMessage = nil
-    guard setupState.testSuccessful else {
-      setupState.saveErrorMessage = "Test this provider successfully before completing setup."
+    // Only Local AI can be saved before its test passes, while the model downloads.
+    guard setupState.testSuccessful || (allowUntested && providerType == .local) else {
+      setupState.saveErrorMessage = String(
+        localized: "Test this provider successfully before completing setup.")
       return false
     }
 
@@ -717,7 +776,9 @@ struct LLMProviderSetupView: View {
       if !cleanedKey.isEmpty {
         guard KeychainManager.shared.store(cleanedKey, for: "gemini") else {
           let message =
-            "Couldn't save your API key to Keychain. Please unlock Keychain and try again."
+            String(
+              localized:
+                "Couldn't save your API key to Keychain. Please unlock Keychain and try again.")
           setupState.geminiAPIKeySaveError = message
           setupState.saveErrorMessage = message
           return false
@@ -734,26 +795,36 @@ struct LLMProviderSetupView: View {
     if providerType == .openAICompatible {
       guard persistOpenAICompatibleSettings() else {
         setupState.saveErrorMessage =
-          "Dayflow couldn't save this endpoint configuration. Your previous configuration is still active."
+          String(
+            localized:
+              "Dayflow couldn't save this endpoint configuration. Your previous configuration is still active."
+          )
         return false
       }
     }
 
     do {
-      try LLMProviderSetupPreferences.markComplete(providerType)
+      try LLMProviderSetupPreferences.markComplete(effectiveProviderType)
       return true
     } catch {
       setupState.saveErrorMessage =
-        "Dayflow couldn't finish saving this provider. Please try again."
+        String(localized: "Dayflow couldn't finish saving this provider. Please try again.")
       return false
     }
   }
 
   func completeSetup() {
-    guard saveConfiguration() else { return }
-    guard onComplete() else {
+    completeSetup(allowUntested: false)
+  }
+
+  func completeSetup(allowUntested: Bool) {
+    guard saveConfiguration(allowUntested: allowUntested) else { return }
+    guard onComplete(effectiveProviderType) else {
       setupState.saveErrorMessage =
-        "The provider is configured, but Dayflow couldn't update your routing. Your previous selection is still active."
+        String(
+          localized:
+            "The provider is configured, but Dayflow couldn't update your routing. Your previous selection is still active."
+        )
       return
     }
   }
@@ -815,7 +886,7 @@ struct LLMProviderSetupView: View {
   }
 
   func openGoogleAIStudio() {
-    if let url = URL(string: "https://aistudio.google.com/app/apikey") {
+    if let url = URL(string: "https://aistudio.google.com/apikey") {
       NSWorkspace.shared.open(url)
     }
   }

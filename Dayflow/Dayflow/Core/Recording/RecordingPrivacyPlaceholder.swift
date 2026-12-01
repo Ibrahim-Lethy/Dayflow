@@ -2,14 +2,26 @@ import AppKit
 import Foundation
 
 enum RecordingPrivacyPlaceholder {
+  /// Renders a redaction card at exactly `width` x `height` pixels so it slots into
+  /// the current segment without forcing a resolution change.
   @MainActor
-  static func jpegData(
-    size: CGSize,
-    quality: CGFloat,
-    applicationName: String = "Private app"
-  ) -> Data? {
-    let image = NSImage(size: size)
-    image.lockFocus()
+  static func image(
+    width: Int,
+    height: Int,
+    applicationName: String = "Private app",
+    detail: String? = nil
+  ) -> CGImage? {
+    guard
+      let context = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)
+    else { return nil }
+
+    let size = CGSize(width: width, height: height)
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
 
     NSColor(calibratedWhite: 0.08, alpha: 1).setFill()
     NSBezierPath(rect: NSRect(origin: .zero, size: size)).fill()
@@ -17,7 +29,11 @@ enum RecordingPrivacyPlaceholder {
     let maxTextWidth = size.width * 0.82
     let title = "\(displayName(applicationName)) hidden by your privacy settings"
     let subtitle =
-      "This screenshot was saved without the app's contents because you blocked it from recording."
+      detail
+      ?? String(
+        localized:
+          "This screenshot was saved without the app's contents because you blocked it from recording."
+      )
     drawCenteredText(
       title,
       fontSize: min(size.width, size.height) * 0.035,
@@ -31,15 +47,8 @@ enum RecordingPrivacyPlaceholder {
       maxWidth: maxTextWidth
     )
 
-    image.unlockFocus()
-
-    guard let tiffData = image.tiffRepresentation,
-      let bitmap = NSBitmapImageRep(data: tiffData)
-    else {
-      return nil
-    }
-
-    return bitmap.representation(using: .jpeg, properties: [.compressionFactor: quality])
+    NSGraphicsContext.current?.flushGraphics()
+    return context.makeImage()
   }
 
   private static func drawCenteredText(
@@ -90,6 +99,6 @@ enum RecordingPrivacyPlaceholder {
 
   private static func displayName(_ applicationName: String) -> String {
     let trimmed = applicationName.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? "Private app" : trimmed
+    return trimmed.isEmpty ? String(localized: "Private app") : trimmed
   }
 }

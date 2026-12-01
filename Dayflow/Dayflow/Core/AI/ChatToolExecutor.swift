@@ -34,8 +34,8 @@ enum ChatTool: String, Codable, CaseIterable {
 
   var displayName: String {
     switch self {
-    case .fetchTimeline: return "Fetching timeline"
-    case .fetchObservations: return "Fetching observations"
+    case .fetchTimeline: return String(localized: "Fetching timeline")
+    case .fetchObservations: return String(localized: "Fetching observations")
     }
   }
 }
@@ -83,7 +83,8 @@ final class ChatToolExecutor {
   static func parseToolCall(from text: String) -> ChatToolRequest? {
     // Look for JSON in the response
     guard let jsonStart = text.firstIndex(of: "{"),
-      let jsonEnd = text.lastIndex(of: "}")
+      let jsonEnd = text.lastIndex(of: "}"),
+      jsonStart <= jsonEnd
     else {
       return nil
     }

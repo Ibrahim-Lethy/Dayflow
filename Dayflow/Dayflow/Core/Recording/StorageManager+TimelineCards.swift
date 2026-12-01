@@ -3,6 +3,35 @@ import GRDB
 import Sentry
 
 extension StorageManager {
+  /// Check whether a day meets the requested timeline activity threshold. Uses the stored day,
+  /// like `fetchTimelineCards(forDay:)`, so a day recorded in another zone counts its own cards.
+  func hasMinimumTimelineActivity(forDay day: String, minimumMinutes: Int = 60) -> Bool {
+    // Sum total duration of timeline cards for the day
+    let totalMinutes: Int? = try? timedRead("hasMinimumTimelineActivity") { db in
+      // Calculate sum of (end_ts - start_ts) for all cards, converted to minutes
+      let result = try Int.fetchOne(
+        db,
+        sql: """
+              SELECT COALESCE(SUM(end_ts - start_ts), 0) / 60 as total_minutes
+              FROM timeline_cards
+              WHERE day = ?
+                AND is_deleted = 0
+          """, arguments: [day])
+      return result
+    }
+
+    return (totalMinutes ?? 0) >= minimumMinutes
+  }
+
+  func hasAnyTimelineCards() -> Bool {
+    (try? timedRead("hasAnyTimelineCards") { db in
+      try Bool.fetchOne(
+        db,
+        sql: "SELECT EXISTS(SELECT 1 FROM timeline_cards WHERE is_deleted = 0 LIMIT 1)"
+      ) ?? false
+    }) ?? false
+  }
+
   /// Active cards carrying this exact category label. Used by the agent
   /// bridge to tell the user how many activities a category delete orphans.
   func countTimelineCards(inCategory category: String) -> Int {
@@ -235,6 +264,7 @@ extension StorageManager {
       title: title, category: category, start: start, end: end)
     let formatter = Self.timelineClockFormatter
     let day = values.start.getDayInfoFor4AMBoundary().dayString
+    let utcOffset = Calendar.current.timeZone.secondsFromGMT(for: values.start)
 
     return try timedWrite("createUserTimelineCard") { db in
       try db.execute(
@@ -242,13 +272,13 @@ extension StorageManager {
               INSERT INTO timeline_cards(
                 batch_id, start, end, start_ts, end_ts, day, title,
                 summary, category, subcategory, detailed_summary, metadata,
-                is_user_modified
-              ) VALUES (NULL, ?, ?, ?, ?, ?, ?, '', ?, '', '', NULL, 1)
+                utc_offset, is_user_modified
+              ) VALUES (NULL, ?, ?, ?, ?, ?, ?, '', ?, '', '', NULL, ?, 1)
           """,
         arguments: [
           formatter.string(from: values.start), formatter.string(from: values.end),
           Int(values.start.timeIntervalSince1970), Int(values.end.timeIntervalSince1970),
-          day, values.title, values.category,
+          day, values.title, values.category, utcOffset,
         ]
       )
       return db.lastInsertedRowID
@@ -262,19 +292,20 @@ extension StorageManager {
       title: title, category: category, start: start, end: end)
     let formatter = Self.timelineClockFormatter
     let day = values.start.getDayInfoFor4AMBoundary().dayString
+    let utcOffset = Calendar.current.timeZone.secondsFromGMT(for: values.start)
 
     try timedWrite("updateUserTimelineCard") { db in
       try db.execute(
         sql: """
               UPDATE timeline_cards
               SET title = ?, category = ?, start = ?, end = ?,
-                  start_ts = ?, end_ts = ?, day = ?, is_user_modified = 1
+                  start_ts = ?, end_ts = ?, day = ?, utc_offset = ?, is_user_modified = 1
               WHERE id = ? AND is_deleted = 0
           """,
         arguments: [
           values.title, values.category, formatter.string(from: values.start),
           formatter.string(from: values.end), Int(values.start.timeIntervalSince1970),
-          Int(values.end.timeIntervalSince1970), day, id,
+          Int(values.end.timeIntervalSince1970), day, utcOffset, id,
         ]
       )
       guard db.changesCount == 1 else { throw TimelineEventError.cardNotFound }
@@ -334,9 +365,9 @@ extension StorageManager {
         sql: """
               INSERT INTO timeline_cards(
                   batch_id, start, end, start_ts, end_ts, day, title,
-                  summary, category, subcategory, detailed_summary, metadata
+                  summary, category, subcategory, detailed_summary, metadata, utc_offset
               )
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           """,
         arguments: [
           nil,  // batch_id is NULL for onboarding card
@@ -351,6 +382,7 @@ extension StorageManager {
           "Setup",
           "",  // detailed_summary - empty string (not NULL, as GRDB decode expects non-optional)
           metadataString,
+          Calendar.current.timeZone.secondsFromGMT(for: startTime),
         ])
     }
   }
@@ -376,10 +408,10 @@ extension StorageManager {
       let localEngine = UserDefaults.standard.string(forKey: "llmLocalEngine") ?? "ollama"
       if localEngine == "lmstudio" {
         return
-          "You successfully installed Dayflow with LM Studio — your data stays 100% on your device. Come back in 30 minutes to see your first real activity card! ✨ (This is a sample card, so you can see what your timeline will look like.)"
+          "You successfully installed Dayflow with LM Studio, and your data stays 100% on your device. Come back in 30 minutes to see your first real activity card! ✨ (This is a sample card, so you can see what your timeline will look like.)"
       } else {
         return
-          "You successfully installed Dayflow with Ollama — your data stays 100% on your device. Come back in 30 minutes to see your first real activity card! ✨ (This is a sample card, so you can see what your timeline will look like.)"
+          "You successfully installed Dayflow with Ollama, and your data stays 100% on your device. Come back in 30 minutes to see your first real activity card! ✨ (This is a sample card, so you can see what your timeline will look like.)"
       }
 
     case .dayflow:
@@ -408,44 +440,7 @@ extension StorageManager {
                   AND is_deleted = 0
                 ORDER BY start ASC
             """, arguments: [batchId]
-        ).map { row in
-          var distractions: [Distraction]? = nil
-          var appSites: AppSites? = nil
-          var isBackupGenerated: Bool? = nil
-          if let metadataString: String = row["metadata"],
-            let jsonData = metadataString.data(using: .utf8)
-          {
-            if let meta = try? decoder.decode(TimelineMetadata.self, from: jsonData) {
-              distractions = meta.distractions
-              appSites = meta.appSites
-              isBackupGenerated = meta.isBackupGenerated
-            } else if let legacy = try? decoder.decode([Distraction].self, from: jsonData) {
-              distractions = legacy
-            }
-          }
-          // subcategory/summary/detailed_summary are nullable in the schema —
-          // decode NULL as "" because the model fields are non-optional and would trap.
-          return TimelineCard(
-            recordId: row["id"],
-            batchId: batchId,
-            startTimestamp: row["start"] ?? "",
-            endTimestamp: row["end"] ?? "",
-            category: row["category"],
-            subcategory: row["subcategory"] ?? "",
-            title: row["title"],
-            summary: row["summary"] ?? "",
-            detailedSummary: row["detailed_summary"] ?? "",
-            day: row["day"],
-            distractions: distractions,
-            videoSummaryURL: row["video_summary_url"],
-            otherVideoSummaryURLs: nil,
-            appSites: appSites,
-            isBackupGenerated: isBackupGenerated,
-            startTs: row["start_ts"],
-            endTs: row["end_ts"],
-            isUserModified: (row["is_user_modified"] as Int? ?? 0) != 0
-          )
-        }
+        ).map { timelineCard(from: $0, decoder: decoder) }
       }) ?? []
   }
 
@@ -488,84 +483,28 @@ extension StorageManager {
       }) ?? []
   }
 
+  /// Cards whose stored day is `day`. Each card's day was set in the zone it was recorded in,
+  /// so a day recorded in Tokyo stays together when viewed from San Francisco.
   func fetchTimelineCards(forDay day: String) -> [TimelineCard] {
+    fetchTimelineCards(fromDay: day, throughDay: day)
+  }
+
+  /// Cards whose stored day falls between the two day keys, both included.
+  func fetchTimelineCards(fromDay firstDay: String, throughDay lastDay: String) -> [TimelineCard] {
     let decoder = JSONDecoder()
-
-    guard let dayDate = dateFormatter.date(from: day) else {
-      return []
-    }
-
-    let calendar = Calendar.current
-
-    // Get 4 AM of the given day as the start
-    var startComponents = calendar.dateComponents([.year, .month, .day], from: dayDate)
-    startComponents.hour = 4
-    startComponents.minute = 0
-    startComponents.second = 0
-    guard let dayStart = calendar.date(from: startComponents) else { return [] }
-
-    // Get 4 AM of the next day as the end
-    guard let nextDay = calendar.date(byAdding: .day, value: 1, to: dayDate) else { return [] }
-    var endComponents = calendar.dateComponents([.year, .month, .day], from: nextDay)
-    endComponents.hour = 4
-    endComponents.minute = 0
-    endComponents.second = 0
-    guard let dayEnd = calendar.date(from: endComponents) else { return [] }
-
-    let startTs = Int(dayStart.timeIntervalSince1970)
-    let endTs = Int(dayEnd.timeIntervalSince1970)
-
-    let cards: [TimelineCard]? = try? timedRead("fetchTimelineCards(forDay:\(day))") { db in
+    let cards: [TimelineCard]? = try? timedRead(
+      "fetchTimelineCards(fromDay:\(firstDay),throughDay:\(lastDay))"
+    ) { db in
       try Row.fetchAll(
         db,
         sql: """
               SELECT * FROM timeline_cards
-              WHERE start_ts < ? AND end_ts > ?
+              WHERE day >= ? AND day <= ?
                 AND is_deleted = 0
               ORDER BY start_ts ASC, start ASC
-          """, arguments: [endTs, startTs]
+          """, arguments: [firstDay, lastDay]
       )
-      .map { row in
-        // Decode metadata JSON (supports object or legacy array)
-        var distractions: [Distraction]? = nil
-        var appSites: AppSites? = nil
-        var isBackupGenerated: Bool? = nil
-        if let metadataString: String = row["metadata"],
-          let jsonData = metadataString.data(using: .utf8)
-        {
-          if let meta = try? decoder.decode(TimelineMetadata.self, from: jsonData) {
-            distractions = meta.distractions
-            appSites = meta.appSites
-            isBackupGenerated = meta.isBackupGenerated
-          } else if let legacy = try? decoder.decode([Distraction].self, from: jsonData) {
-            distractions = legacy
-          }
-        }
-
-        // Create TimelineCard instance using renamed columns.
-        // subcategory/summary/detailed_summary are nullable in the schema —
-        // decode NULL as "" because the model fields are non-optional and would trap.
-        return TimelineCard(
-          recordId: row["id"],
-          batchId: row["batch_id"],
-          startTimestamp: row["start"] ?? "",  // Use row["start"]
-          endTimestamp: row["end"] ?? "",  // Use row["end"]
-          category: row["category"],
-          subcategory: row["subcategory"] ?? "",
-          title: row["title"],
-          summary: row["summary"] ?? "",
-          detailedSummary: row["detailed_summary"] ?? "",
-          day: row["day"],
-          distractions: distractions,
-          videoSummaryURL: row["video_summary_url"],
-          otherVideoSummaryURLs: nil,
-          appSites: appSites,
-          isBackupGenerated: isBackupGenerated,
-          startTs: row["start_ts"],
-          endTs: row["end_ts"],
-          isUserModified: (row["is_user_modified"] as Int? ?? 0) != 0
-        )
-      }
+      .map { timelineCard(from: $0, decoder: decoder) }
     }
     return cards ?? []
   }
@@ -591,50 +530,80 @@ extension StorageManager {
               ORDER BY start_ts ASC
           """, arguments: [toTs, fromTs, fromTs, toTs]
       )
-      .map { row in
-        // Decode metadata JSON (supports object or legacy array)
-        var distractions: [Distraction]? = nil
-        var appSites: AppSites? = nil
-        var isBackupGenerated: Bool? = nil
-        if let metadataString: String = row["metadata"],
-          let jsonData = metadataString.data(using: .utf8)
-        {
-          if let meta = try? decoder.decode(TimelineMetadata.self, from: jsonData) {
-            distractions = meta.distractions
-            appSites = meta.appSites
-            isBackupGenerated = meta.isBackupGenerated
-          } else if let legacy = try? decoder.decode([Distraction].self, from: jsonData) {
-            distractions = legacy
-          }
-        }
+      .map { timelineCard(from: $0, decoder: decoder) }
+    }
+    return cards ?? []
+  }
 
-        // Create TimelineCard instance using renamed columns.
-        // subcategory/summary/detailed_summary are nullable in the schema —
-        // decode NULL as "" because the model fields are non-optional and would trap.
-        return TimelineCard(
-          recordId: row["id"],
-          batchId: row["batch_id"],
-          startTimestamp: row["start"] ?? "",
-          endTimestamp: row["end"] ?? "",
-          category: row["category"],
-          subcategory: row["subcategory"] ?? "",
-          title: row["title"],
-          summary: row["summary"] ?? "",
-          detailedSummary: row["detailed_summary"] ?? "",
-          day: row["day"],
-          distractions: distractions,
-          videoSummaryURL: row["video_summary_url"],
-          otherVideoSummaryURLs: nil,
-          appSites: appSites,
-          isBackupGenerated: isBackupGenerated,
-          startTs: row["start_ts"],
-          endTs: row["end_ts"],
-          isUserModified: (row["is_user_modified"] as Int? ?? 0) != 0
-        )
+  /// Builds a card from a `timeline_cards` row.
+  private func timelineCard(from row: Row, decoder: JSONDecoder) -> TimelineCard {
+    // Decode metadata JSON (supports object or legacy array)
+    var distractions: [Distraction]? = nil
+    var appSites: AppSites? = nil
+    var isBackupGenerated: Bool? = nil
+    if let metadataString: String = row["metadata"],
+      let jsonData = metadataString.data(using: .utf8)
+    {
+      if let meta = try? decoder.decode(TimelineMetadata.self, from: jsonData) {
+        distractions = meta.distractions
+        appSites = meta.appSites
+        isBackupGenerated = meta.isBackupGenerated
+      } else if let legacy = try? decoder.decode([Distraction].self, from: jsonData) {
+        distractions = legacy
       }
     }
-    let result = cards ?? []
-    return result
+
+    // subcategory/summary/detailed_summary are nullable in the schema —
+    // decode NULL as "" because the model fields are non-optional and would trap.
+    return TimelineCard(
+      recordId: row["id"],
+      batchId: row["batch_id"],
+      startTimestamp: row["start"] ?? "",
+      endTimestamp: row["end"] ?? "",
+      category: row["category"],
+      subcategory: row["subcategory"] ?? "",
+      title: row["title"],
+      summary: row["summary"] ?? "",
+      detailedSummary: row["detailed_summary"] ?? "",
+      day: row["day"],
+      distractions: distractions,
+      videoSummaryURL: row["video_summary_url"],
+      otherVideoSummaryURLs: nil,
+      appSites: appSites,
+      isBackupGenerated: isBackupGenerated,
+      startTs: row["start_ts"],
+      endTs: row["end_ts"],
+      utcOffset: row["utc_offset"],
+      isUserModified: (row["is_user_modified"] as Int? ?? 0) != 0
+    )
+  }
+
+  /// The zone a batch was recorded in. Batches saved before zones were stored fall back to the
+  /// offset of their own earlier cards, then to the Mac's current zone.
+  private func recordedTimeZone(forBatch batchId: Int64?, db: Database) throws -> TimeZone {
+    let currentZone = Calendar.current.timeZone
+    guard let batchId else { return currentZone }
+
+    if let identifier = try String.fetchOne(
+      db, sql: "SELECT time_zone FROM analysis_batches WHERE id = ?", arguments: [batchId]),
+      let zone = TimeZone(identifier: identifier)
+    {
+      return zone
+    }
+
+    if let offset = try Int.fetchOne(
+      db,
+      sql: """
+            SELECT utc_offset FROM timeline_cards
+            WHERE batch_id = ? AND utc_offset IS NOT NULL
+            ORDER BY id DESC LIMIT 1
+        """, arguments: [batchId]),
+      let zone = TimeZone(secondsFromGMT: offset)
+    {
+      return zone
+    }
+
+    return currentZone
   }
 
   func hasTimelineCardConnected(
@@ -678,6 +647,25 @@ extension StorageManager {
               AND category != 'System'
           """,
         arguments: [startTs, endTs]
+      )
+    }
+
+    return (totalSeconds ?? 0) / 60.0
+  }
+
+  /// Minutes of tracked activity on a stored day, counted the same way as the time-range version.
+  func fetchTotalMinutesTracked(forDay day: String) -> Double {
+    let totalSeconds: Double? = try? timedRead("fetchTotalMinutesTracked(forDay:)") { db in
+      try Double.fetchOne(
+        db,
+        sql: """
+              SELECT COALESCE(SUM(end_ts - start_ts), 0)
+              FROM timeline_cards
+              WHERE day = ?
+              AND is_deleted = 0
+              AND category != 'System'
+          """,
+        arguments: [day]
       )
     }
 
@@ -867,23 +855,28 @@ extension StorageManager {
     }
   }
 
-  func fetchLastTimelineCard(endingBefore: Date) -> TimelineCardWithTimestamps? {
+  /// The card right before a batch: of the cards that start before it, the one ending last.
+  /// Its end can fall after the batch's start, because card times are rounded to the minute.
+  func fetchTimelineCardEndingLast(startingBefore: Date, excludingBatchId: Int64)
+    -> TimelineCardWithTimestamps?
+  {
     let decoder = JSONDecoder()
-    let beforeTs = Int(endingBefore.timeIntervalSince1970)
+    let beforeTs = Int(startingBefore.timeIntervalSince1970)
 
-    return try? timedRead("fetchLastTimelineCard(endingBefore:)") { db in
+    return try? timedRead("fetchTimelineCardEndingLast(startingBefore:)") { db in
       guard
         let row = try Row.fetchOne(
           db,
           sql: """
                 SELECT *
                 FROM timeline_cards
-                WHERE end_ts <= ?
+                WHERE start_ts < ?
+                  AND batch_id IS NOT ?
                   AND is_deleted = 0
                 ORDER BY end_ts DESC, id DESC
                 LIMIT 1
             """,
-          arguments: [beforeTs]
+          arguments: [beforeTs, excludingBatchId]
         )
       else {
         return nil
@@ -920,20 +913,106 @@ extension StorageManager {
     }
   }
 
+  /// Writes an idle batch's card without touching other batches' cards. The only cards removed
+  /// are this batch's own earlier ones: an error card from a failed attempt, or output from an
+  /// earlier run. With `extendingCardId`, that previous idle card is stretched to `endTs`
+  /// instead of adding a new card.
+  func saveIdleBatchCard(
+    _ card: TimelineCardShell, startTs: Int, endTs: Int, batchId: Int64, extendingCardId: Int64?
+  ) -> (cardId: Int64?, deletedVideoPaths: [String]) {
+    let metadata = TimelineMetadata(
+      distractions: nil, appSites: nil, isBackupGenerated: nil, idle: card.idleMetadata)
+    let metadataString = (try? JSONEncoder().encode(metadata)).flatMap {
+      String(data: $0, encoding: .utf8)
+    }
+    let startDate = Date(timeIntervalSince1970: TimeInterval(startTs))
+    let endDate = Date(timeIntervalSince1970: TimeInterval(endTs))
+
+    var cardId: Int64?
+    var videoPaths: [String] = []
+    try? timedWrite("saveIdleBatchCard") { db in
+      let recordedZone = try recordedTimeZone(forBatch: batchId, db: db)
+      let (dayString, _, _) = startDate.getDayInfoFor4AMBoundary(
+        in: ClockTime.calendar(in: recordedZone))
+
+      videoPaths = try String.fetchAll(
+        db,
+        sql: """
+              SELECT video_summary_url FROM timeline_cards
+              WHERE batch_id = ? AND is_deleted = 0 AND video_summary_url IS NOT NULL
+          """, arguments: [batchId])
+      try db.execute(
+        sql: "UPDATE timeline_cards SET is_deleted = 1 WHERE batch_id = ? AND is_deleted = 0",
+        arguments: [batchId])
+
+      if let extendingCardId {
+        // Label the new end in the zone the extended card was recorded in.
+        let extendedBatchId = try Int64.fetchOne(
+          db, sql: "SELECT batch_id FROM timeline_cards WHERE id = ?",
+          arguments: [extendingCardId])
+        let extendedZone =
+          extendedBatchId == nil
+          ? recordedZone : try recordedTimeZone(forBatch: extendedBatchId, db: db)
+        try db.execute(
+          sql: """
+                UPDATE timeline_cards
+                SET end = ?, end_ts = ?, metadata = ?
+                WHERE id = ? AND is_deleted = 0
+            """,
+          arguments: [
+            ClockTime.label(for: endDate, in: extendedZone), endTs, metadataString,
+            extendingCardId,
+          ])
+        cardId = db.changesCount > 0 ? extendingCardId : nil
+      } else {
+        try db.execute(
+          sql: """
+                INSERT INTO timeline_cards(
+                    batch_id, start, end, start_ts, end_ts, day, title,
+                    summary, category, subcategory, detailed_summary, metadata, utc_offset
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+          arguments: [
+            batchId,
+            ClockTime.label(for: startDate, in: recordedZone),
+            ClockTime.label(for: endDate, in: recordedZone),
+            startTs, endTs, dayString, card.title,
+            card.summary, card.category, card.subcategory, card.detailedSummary, metadataString,
+            recordedZone.secondsFromGMT(for: startDate),
+          ])
+        cardId = db.lastInsertedRowID
+      }
+    }
+    return (cardId, videoPaths)
+  }
+
   func replaceTimelineCardsInRange(
     from: Date, to: Date, with newCards: [TimelineCardShell], batchId: Int64
   ) -> (insertedIds: [Int64], deletedVideoPaths: [String]) {
+    replaceTimelineCardsInRange(
+      from: from, to: to, with: newCards, batchId: batchId,
+      keepingNewerBatchesCardsStartingAfter: nil)
+  }
+
+  /// Soft-deletes the cards in the range and inserts the new ones.
+  ///
+  /// Pass `keepingNewerBatchesCardsStartingAfter` (this batch's start) when the caller never
+  /// showed its model the cards of newer batches, which happens when this batch finishes after a
+  /// newer one, such as a retry. Cards from batches that started later and that begin after that
+  /// moment then stay, even where clock times rounded to the minute make them overlap the range.
+  func replaceTimelineCardsInRange(
+    from: Date, to: Date, with newCards: [TimelineCardShell], batchId: Int64,
+    keepingNewerBatchesCardsStartingAfter keepAfter: Date?
+  ) -> (insertedIds: [Int64], deletedVideoPaths: [String]) {
     let fromTs = Int(from.timeIntervalSince1970)
     let toTs = Int(to.timeIntervalSince1970)
+    // Without a cutoff, the far-future default keeps nothing back.
+    let keepAfterTs = keepAfter.map { Int($0.timeIntervalSince1970) } ?? Int.max
 
     let encoder = JSONEncoder()
     var insertedIds: [Int64] = []
     var videoPaths: [String] = []
-
-    // Setup date formatter for parsing clock times
-    let timeFormatter = DateFormatter()
-    timeFormatter.dateFormat = "h:mm a"
-    timeFormatter.locale = Locale(identifier: "en_US_POSIX")
 
     try? timedWrite("replaceTimelineCardsInRange(\(newCards.count)_cards)") { db in
       // First, fetch the video paths that will be soft-deleted
@@ -948,7 +1027,9 @@ extension StorageManager {
                  AND is_deleted = 0
                  AND is_user_modified = 0
                  AND (category != 'System' OR batch_id = ?)
-          """, arguments: [toTs, fromTs, fromTs, toTs, batchId])
+                 AND NOT (start_ts > ? AND COALESCE(batch_id, -1) IN (
+                   SELECT id FROM analysis_batches WHERE batch_start_ts > ?))
+          """, arguments: [toTs, fromTs, fromTs, toTs, batchId, keepAfterTs, keepAfterTs])
 
       videoPaths = videoRows.compactMap { $0["video_summary_url"] as? String }
 
@@ -962,7 +1043,9 @@ extension StorageManager {
                  AND is_deleted = 0
                  AND is_user_modified = 0
                  AND (category != 'System' OR batch_id = ?)
-          """, arguments: [toTs, fromTs, fromTs, toTs, batchId])
+                 AND NOT (start_ts > ? AND COALESCE(batch_id, -1) IN (
+                   SELECT id FROM analysis_batches WHERE batch_start_ts > ?))
+          """, arguments: [toTs, fromTs, fromTs, toTs, batchId, keepAfterTs, keepAfterTs])
 
       for _ in cardsToDelete {
         // Cards being deleted - no-op needed, just iterating to trigger side effects
@@ -979,7 +1062,9 @@ extension StorageManager {
                  AND is_deleted = 0
                  AND is_user_modified = 0
                  AND (category != 'System' OR batch_id = ?)
-          """, arguments: [toTs, fromTs, fromTs, toTs, batchId])
+                 AND NOT (start_ts > ? AND COALESCE(batch_id, -1) IN (
+                   SELECT id FROM analysis_batches WHERE batch_start_ts > ?))
+          """, arguments: [toTs, fromTs, fromTs, toTs, batchId, keepAfterTs, keepAfterTs])
 
       // Verify soft deletion (count remaining active cards)
       let remainingCount =
@@ -996,6 +1081,13 @@ extension StorageManager {
       } else {
       }
 
+      // The model was given clock times in the Mac's current zone, so its answer is read in that
+      // zone. What's stored (labels, day, offset) uses the zone the batch was recorded in.
+      let processingCalendar = Calendar.current
+      let anchor = from.addingTimeInterval(to.timeIntervalSince(from) / 2.0)
+      let recordedZone = try recordedTimeZone(forBatch: batchId, db: db)
+      let recordedCalendar = ClockTime.calendar(in: recordedZone)
+
       // Insert new cards
       for card in newCards {
         // Encode metadata object with distractions and appSites
@@ -1009,68 +1101,40 @@ extension StorageManager {
           String(data: $0, encoding: .utf8)
         }
 
-        // Resolve clock-only timestamps by picking the nearest day to the window midpoint
-        let calendar = Calendar.current
-        let anchor = from.addingTimeInterval(to.timeIntervalSince(from) / 2.0)
-
-        let resolveClock: (Int, Int) -> Date = { hour, minute in
-          guard
-            let sameDay = calendar.date(bySettingHour: hour, minute: minute, second: 0, of: anchor)
-          else {
-            return anchor
-          }
-          let previousDay = calendar.date(byAdding: .day, value: -1, to: sameDay) ?? sameDay
-          let nextDay = calendar.date(byAdding: .day, value: 1, to: sameDay) ?? sameDay
-
-          let candidates = [previousDay, sameDay, nextDay]
-          return candidates.min { lhs, rhs in
-            abs(lhs.timeIntervalSince(anchor)) < abs(rhs.timeIntervalSince(anchor))
-          } ?? sameDay
-        }
-
-        guard let startTime = timeFormatter.date(from: card.startTimestamp),
-          let endTime = timeFormatter.date(from: card.endTimestamp)
+        // Resolve clock-only times to the moment nearest the window midpoint
+        guard let start = ClockTime.hourAndMinute(of: card.startTimestamp),
+          let end = ClockTime.hourAndMinute(of: card.endTimestamp),
+          let startDate = ClockTime.resolve(
+            hour: start.hour, minute: start.minute, nearest: anchor, calendar: processingCalendar),
+          // The end is the first moment at or after the start with that clock time, which also
+          // handles midnight and the repeated hour on the night clocks fall back.
+          let endDate = ClockTime.resolve(
+            hour: end.hour, minute: end.minute, onOrAfter: startDate, calendar: processingCalendar)
         else {
           continue
         }
 
-        let startComponents = calendar.dateComponents([.hour, .minute], from: startTime)
-        guard let startHour = startComponents.hour, let startMinute = startComponents.minute else {
-          continue
-        }
-
-        let startDate = resolveClock(startHour, startMinute)
-
         let startTs = Int(startDate.timeIntervalSince1970)
-
-        let endComponents = calendar.dateComponents([.hour, .minute], from: endTime)
-        guard let endHour = endComponents.hour, let endMinute = endComponents.minute else {
-          continue
-        }
-
-        var endDate = resolveClock(endHour, endMinute)
-
-        // Handle midnight crossing: if end time is before start time, it must be the next day
-        if endDate < startDate {
-          endDate = calendar.date(byAdding: .day, value: 1, to: endDate) ?? endDate
-        }
-
         let endTs = Int(endDate.timeIntervalSince1970)
 
         // Calculate the day string using 4 AM boundary rules
-        let (dayString, _, _) = startDate.getDayInfoFor4AMBoundary()
+        let (dayString, _, _) = startDate.getDayInfoFor4AMBoundary(in: recordedCalendar)
 
         try db.execute(
           sql: """
                 INSERT INTO timeline_cards(
                     batch_id, start, end, start_ts, end_ts, day, title,
-                    summary, category, subcategory, detailed_summary, metadata
+                    summary, category, subcategory, detailed_summary, metadata, utc_offset
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
           arguments: [
-            batchId, card.startTimestamp, card.endTimestamp, startTs, endTs, dayString, card.title,
+            batchId,
+            ClockTime.label(for: startDate, in: recordedZone),
+            ClockTime.label(for: endDate, in: recordedZone),
+            startTs, endTs, dayString, card.title,
             card.summary, card.category, card.subcategory, card.detailedSummary, metadataString,
+            recordedZone.secondsFromGMT(for: startDate),
           ])
 
         // Capture the ID of the inserted card

@@ -16,8 +16,14 @@ struct MainView: View {
   @EnvironmentObject var appState: AppState
   @EnvironmentObject var categoryStore: CategoryStore
   @Environment(\.accessibilityReduceMotion) var reduceMotion
-  @ObservedObject private var authManager = DayflowAuthManager.shared
+  @Environment(\.dayflowTheme) var theme
+  @Environment(\.stylePreviewAfter) var stylePreviewAfter
   @State var selectedIcon: SidebarIcon = .timeline
+  // Flow's web view outlives a switch to another tab by `flowKeepAlive`, so a
+  // quick look at the timeline doesn't reload Flow or cut off a voice call.
+  @State var flowAlive = false
+  @State var flowTeardown: Task<Void, Never>?
+  static let flowKeepAlive: Duration = .seconds(5 * 60)
   @State var selectedDate = timelineDisplayDate(from: Date())
   @State var cachedTimelineWeekRange: TimelineWeekRange = TimelineWeekRange.containing(
     timelineDisplayDate(from: Date()))
@@ -37,6 +43,9 @@ struct MainView: View {
   @State var refreshActivitiesTrigger: Int = 0
   @ObservedObject var inactivity = InactivityMonitor.shared
   @ObservedObject var pauseManager = PauseManager.shared
+  @ObservedObject var dailyBrief = DailyBriefStore.shared
+  /// Blurs the main window while the Privacy Shield upgrade modal is up.
+  @ObservedObject var privacyShield = PrivacyShield.shared
 
   // Animation states for orchestrated entrance - Emil Kowalski principles
   @State var logoScale: CGFloat = 0.8
@@ -61,6 +70,9 @@ struct MainView: View {
   @State var lastObservedTimelineDay: String = cachedDayStringFormatter.string(
     from: timelineDisplayDate(from: Date()))
   @State var showCategoryEditor = false
+  // Categories the user turned off in the chip row (keys from categoryFilterKey).
+  // Session-only on purpose: their cards are dimmed, not hidden.
+  @State var mutedCategoryKeys: Set<String> = []
   @State var feedbackModalVisible = false
   @State var feedbackMessage: String = ""
   @State var feedbackShareLogs = true
@@ -80,16 +92,19 @@ struct MainView: View {
   @State var reviewSummaryRefreshToken: Int = 0
   @StateObject var retryCoordinator = RetryCoordinator()
   @State var weeklyHoursFrame: CGRect = .zero
-  @State var timelineTimeLabelFrames: [CGRect] = []
-  @State var weeklyHoursIntersectsCard: Bool = false
+  // Written by the timeline while it scrolls; read only by the footer view,
+  // so MainView never reads its properties in body. Held in @State, not
+  // @StateObject, so MainView doesn't subscribe to its changes.
+  @State var timelineFooterState = TimelineFooterState()
   @State var timelineFailureToastPayload: TimelineFailureToastPayload?
   @State var showScreenRecordingPermissionNotice = false
   @State var didDismissScreenRecordingPermissionNoticeThisSession = false
+  /// macOS says access is granted, but the recorder gave up after captures kept failing.
+  @State var screenCaptureIsFailing = false
   @State var pendingGoalPromptDay: String?
   @Binding var goalFlowPresentation: DayGoalFlowPresentation?
 
   let rateSummaryFooterHeight: CGFloat = 28
-  let weeklyHoursFadeDistance: CGFloat = 12
   var rateSummaryFooterInset: CGFloat {
     selectedActivity == nil ? 0 : rateSummaryFooterHeight
   }
@@ -105,6 +120,9 @@ struct MainView: View {
 
   var body: some View {
     mainLayout
+      .onReceive(NotificationCenter.default.publisher(for: .navigateToSupport)) { _ in
+        selectedIcon = .bug
+      }
       .onReceive(NotificationCenter.default.publisher(for: .navigateToDaily)) { notification in
         let wasAlreadyOnDaily = selectedIcon == .daily
         if let dayString = notification.userInfo?["day"] as? String,
@@ -119,17 +137,25 @@ struct MainView: View {
           selectedIcon = .daily
         }
       }
+      .onReceive(NotificationCenter.default.publisher(for: .navigateToTimeline)) { _ in
+        selectedActivity = nil
+        setSelectedDate(timelineDisplayDate(from: Date()))
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+          selectedIcon = .timeline
+        }
+      }
+      .onReceive(NotificationCenter.default.publisher(for: .navigateToAccountSettings)) { _ in
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+          selectedIcon = .settings
+        }
+        // Settings may not be on screen yet; give it a moment to appear before picking the tab.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+          NotificationCenter.default.post(name: .openAccountSettings, object: nil)
+        }
+      }
       .onReceive(NotificationCenter.default.publisher(for: .navigateToFlow)) { _ in
         withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
           selectedIcon = .flow
-        }
-      }
-      .onChange(of: authManager.flowEnabled) {
-        // Signed out (or access revoked) while on the now-hidden Flow tab.
-        if selectedIcon == .flow,
-          !SidebarView.showsFlowTab(flowEnabled: authManager.flowEnabled)
-        {
-          selectedIcon = .timeline
         }
       }
   }

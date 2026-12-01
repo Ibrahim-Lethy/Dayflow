@@ -11,6 +11,7 @@ import SwiftUI
 struct SettingsView: View {
   private enum SettingsTab: String, CaseIterable, Identifiable {
     case account
+    case permissions
     case storage
     case privacy
     case providers
@@ -22,13 +23,14 @@ struct SettingsView: View {
 
     var title: String {
       switch self {
-      case .account: return "Account"
-      case .storage: return "Storage"
-      case .privacy: return "Privacy"
-      case .providers: return "Providers"
-      case .aiTools: return "MCP / CLI"
-      case .data: return "Export"
-      case .other: return "Other"
+      case .account: return String(localized: "Account")
+      case .permissions: return String(localized: "Permissions")
+      case .storage: return String(localized: "Storage")
+      case .privacy: return String(localized: "Privacy")
+      case .providers: return String(localized: "Providers")
+      case .aiTools: return String(localized: "MCP / CLI")
+      case .data: return String(localized: "Export")
+      case .other: return String(localized: "Other")
       }
     }
   }
@@ -47,7 +49,6 @@ struct SettingsView: View {
 
   var body: some View {
     contentWithSheets
-      .environment(\.colorScheme, .light)
   }
 
   private var contentWithSheets: some View {
@@ -71,8 +72,8 @@ struct SettingsView: View {
         LLMProviderSetupView(
           providerType: wrapper.providerID,
           onBack: { providersViewModel.cancelProviderSetup() },
-          onComplete: {
-            let succeeded = providersViewModel.handleProviderSetupCompletion(wrapper.providerID)
+          onComplete: { configuredProviderID in
+            let succeeded = providersViewModel.handleProviderSetupCompletion(configuredProviderID)
             if succeeded {
               providersViewModel.cancelProviderSetup()
             }
@@ -148,27 +149,32 @@ struct SettingsView: View {
 
   @ViewBuilder
   private var settingsContent: some View {
-    if selectedTab == .privacy {
+    // The privacy tab holds a browser section above an app picker, so it
+    // scrolls like every other tab — it just gets a wider column for the
+    // app grid.
+    ScrollView(.vertical, showsIndicators: false) {
       VStack(alignment: .leading, spacing: 24) {
         tabContent
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .frame(maxWidth: .infinity, alignment: .leading)
       .padding(.top, 24)
       .padding(.trailing, 16)
       .padding(.bottom, 24)
-      .frame(maxWidth: 760, maxHeight: .infinity, alignment: .topLeading)
-    } else {
-      ScrollView(.vertical, showsIndicators: false) {
-        VStack(alignment: .leading, spacing: 24) {
-          tabContent
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 24)
-        .padding(.trailing, 16)
-        .padding(.bottom, 24)
-        .frame(maxWidth: .infinity, minHeight: 0, alignment: .topLeading)
-      }
-      .frame(maxWidth: 600, maxHeight: .infinity, alignment: .topLeading)
+      .frame(maxWidth: .infinity, minHeight: 0, alignment: .topLeading)
+    }
+    .frame(
+      maxWidth: contentMaxWidth,
+      maxHeight: .infinity,
+      alignment: .topLeading
+    )
+  }
+
+  /// Privacy gets room for its app grid, Account for its plan cards (Figma: 794 wide); the rest read best narrow.
+  private var contentMaxWidth: CGFloat {
+    switch selectedTab {
+    case .account: return 820
+    case .privacy: return 760
+    default: return 600
     }
   }
 
@@ -176,7 +182,7 @@ struct SettingsView: View {
     VStack(alignment: .leading, spacing: 0) {
       Text("Settings")
         .font(.custom("InstrumentSerif-Regular", size: 22))
-        .foregroundColor(.black.opacity(0.9))
+        .foregroundColor(SettingsStyle.text)
         .padding(.leading, 10)
         .padding(.bottom, 18)
 
@@ -202,7 +208,7 @@ struct SettingsView: View {
     return VStack(alignment: .leading, spacing: 8) {
       Text("Dayflow v\(version)")
         .font(.custom("Figtree", size: 11))
-        .foregroundColor(.black.opacity(0.4))
+        .foregroundColor(SettingsStyle.meta)
 
       Button {
         NotificationCenter.default.post(name: .showWhatsNew, object: nil)
@@ -214,7 +220,7 @@ struct SettingsView: View {
           Image(systemName: "arrow.up.right")
             .font(.system(size: 9, weight: .semibold))
         }
-        .foregroundColor(Color(red: 0.25, green: 0.17, blue: 0))
+        .foregroundColor(SettingsStyle.ink)
       }
       .buttonStyle(.plain)
       .pointingHandCursor()
@@ -230,14 +236,14 @@ struct SettingsView: View {
       Text(tab.title)
         .font(.custom("Figtree", size: 13))
         .fontWeight(.semibold)
-        .foregroundColor(.black.opacity(selectedTab == tab ? 0.9 : 0.55))
+        .foregroundColor(selectedTab == tab ? SettingsStyle.text : SettingsStyle.secondary)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 8)
         .padding(.horizontal, 10)
         .background {
           if selectedTab == tab {
             RoundedRectangle(cornerRadius: 7)
-              .fill(Color.black.opacity(0.06))
+              .fill(SettingsStyle.subtleFill)
               .matchedGeometryEffect(id: "sidebarSelection", in: sidebarSelectionNamespace)
           }
         }
@@ -256,6 +262,8 @@ struct SettingsView: View {
       switch selectedTab {
       case .account:
         SettingsAccountSection()
+      case .permissions:
+        SettingsPermissionsTabView()
       case .storage:
         SettingsStorageTabView(viewModel: storageViewModel)
       case .privacy:

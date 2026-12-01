@@ -14,6 +14,8 @@ final class UpdaterManager: NSObject, ObservableObject {
   static let shared = UpdaterManager()
 
   private let userDriver = SilentUserDriver()
+  private lazy var interactiveController = SPUStandardUpdaterController(
+    startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
   private lazy var updater: SPUUpdater = {
     SPUUpdater(
       hostBundle: .main,
@@ -42,27 +44,44 @@ final class UpdaterManager: NSObject, ObservableObject {
       "[Sparkle] Info SUPublicEDKey = \(Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") ?? "nil")"
     )
 
-    do {
-      try updater.start()
-      print("[Sparkle] updater.start() OK")
-      print("[Sparkle] feedURL=\(updater.feedURL?.absoluteString ?? "nil")")
-      print("[Sparkle] autoChecks=\(updater.automaticallyChecksForUpdates)")
-      print("[Sparkle] autoDownloads=\(updater.automaticallyDownloadsUpdates)")
-      print("[Sparkle] interval=\(Int(updater.updateCheckInterval))")
-    } catch {
-      print("[Sparkle] updater.start() FAILED: \(error)")
-    }
+    // Debug builds never update themselves. Sparkle would replace the Xcode build with the
+    // released app, which is signed with a different certificate, so macOS stops applying
+    // the Accessibility and Screen Recording permissions granted to the debug build.
+    #if DEBUG
+      print("[Sparkle] Off in Debug builds")
+    #else
+      do {
+        try updater.start()
+        print("[Sparkle] updater.start() OK")
+        print("[Sparkle] feedURL=\(updater.feedURL?.absoluteString ?? "nil")")
+        print("[Sparkle] autoChecks=\(updater.automaticallyChecksForUpdates)")
+        print("[Sparkle] autoDownloads=\(updater.automaticallyDownloadsUpdates)")
+        print("[Sparkle] interval=\(Int(updater.updateCheckInterval))")
+      } catch {
+        print("[Sparkle] updater.start() FAILED: \(error)")
+      }
+    #endif
   }
 
   func checkForUpdates(showUI: Bool = false) {
-    isChecking = true
-    statusText = "Checking…"
-    track(
-      "sparkle_check_triggered",
-      [
-        "mode": showUI ? "manual" : "background"
-      ])
-    updater.checkForUpdatesInBackground()
+    #if DEBUG
+      statusText = "Updates are off in Debug builds"
+      return
+    #else
+      isChecking = true
+      statusText = "Checking…"
+      track(
+        "sparkle_check_triggered",
+        [
+          "mode": showUI ? "manual" : "background"
+        ])
+      if showUI && !DayflowLocalPolicy.isEnabled {
+        interactiveController.startUpdater()
+        interactiveController.checkForUpdates(nil)
+      } else {
+        updater.checkForUpdatesInBackground()
+      }
+    #endif
   }
 }
 
@@ -129,7 +148,7 @@ extension UpdaterManager: SPUUpdaterDelegate {
   nonisolated func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
     Task { @MainActor in
       print("[Sparkle] Will install update: \(item.versionString)")
-      AppDelegate.allowTermination = true
+      AppDelegate.permitTermination(reason: "update_install")
       self.track("sparkle_install_will_start", self.props(for: item))
     }
   }
@@ -139,10 +158,11 @@ extension UpdaterManager: SPUUpdaterDelegate {
     willInstallUpdateOnQuit item: SUAppcastItem,
     immediateInstallationBlock immediateInstallHandler: @escaping () -> Void
   ) -> Bool {
+    guard !DayflowLocalPolicy.isEnabled else { return false }
     // Convert Sparkle's deferred "install on quit" into an immediate install
     Task { @MainActor in
       print("[Sparkle] Immediate install requested for update: \(item.versionString)")
-      AppDelegate.allowTermination = true
+      AppDelegate.permitTermination(reason: "update_install")
       immediateInstallHandler()
       self.track("sparkle_install_immediate", self.props(for: item))
     }
@@ -152,7 +172,7 @@ extension UpdaterManager: SPUUpdaterDelegate {
   nonisolated func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
     Task { @MainActor in
       print("[Sparkle] Updater will relaunch application")
-      AppDelegate.allowTermination = true
+      AppDelegate.permitTermination(reason: "update_install")
       self.track("sparkle_app_relaunching")
     }
   }
@@ -254,7 +274,11 @@ extension UpdaterManager: SPUUpdaterDelegate {
       }
 
       self.statusText = needsInteraction ? "Update needs authorization" : "Update check failed"
-      AppDelegate.allowTermination = needsInteraction
+      if needsInteraction {
+        AppDelegate.permitTermination(reason: "update_install")
+      } else {
+        AppDelegate.allowTermination = false
+      }
       self.track(
         "sparkle_update_error",
         [

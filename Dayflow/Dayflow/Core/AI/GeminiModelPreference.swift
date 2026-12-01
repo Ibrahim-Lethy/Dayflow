@@ -6,37 +6,57 @@
 import Foundation
 
 enum GeminiModel: String, Codable, CaseIterable {
+  case hydrogen = "gemini-4-hydrogen"
+  case flash38 = "gemini-3.8-flash"
+  case flash37 = "gemini-3.7-flash"
   case flash36 = "gemini-3.6-flash"
   case flash35 = "gemini-3.5-flash"
   case flashLite35 = "gemini-3.5-flash-lite"
 
   var displayName: String {
     switch self {
-    case .flash36: return "Gemini 3.6 Flash"
-    case .flash35: return "Gemini 3.5 Flash"
-    case .flashLite35: return "Gemini 3.5 Flash-Lite"
+    case .hydrogen: return String(localized: "Gemini 4 Hydrogen")
+    case .flash38: return String(localized: "Gemini 3.8 Flash")
+    case .flash37: return String(localized: "Gemini 3.7 Flash")
+    case .flash36: return String(localized: "Gemini 3.6 Flash")
+    case .flash35: return String(localized: "Gemini 3.5 Flash")
+    case .flashLite35: return String(localized: "Gemini 3.5 Flash-Lite")
     }
   }
 
   var shortLabel: String {
     switch self {
-    case .flash36: return "3.6 Flash"
-    case .flash35: return "3.5 Flash"
-    case .flashLite35: return "3.5 Flash-Lite"
+    case .hydrogen: return String(localized: "4 Hydrogen")
+    case .flash38: return String(localized: "3.8 Flash")
+    case .flash37: return String(localized: "3.7 Flash")
+    case .flash36: return String(localized: "3.6 Flash")
+    case .flash35: return String(localized: "3.5 Flash")
+    case .flashLite35: return String(localized: "3.5 Flash-Lite")
     }
+  }
+
+  /// Whether the model reads a batch's video and writes its cards in one call. Older models
+  /// keep the transcribe-then-generate path.
+  var supportsOneStepTimeline: Bool {
+    self == .hydrogen
   }
 }
 
 struct GeminiModelPreference: Codable {
-  // Key bump intentionally hard-resets existing users to the new ordering.
-  private static let storageKey = "geminiSelectedModel_v4"
+  // v6 resets everyone onto 4 Hydrogen, which writes cards in one step. Earlier keys kept
+  // users pinned on Flash models that only run the two-step pipeline.
+  private static let storageKey = "geminiSelectedModel_v6"
+  private static let legacyStorageKeys = ["geminiSelectedModel_v5", "geminiSelectedModel_v4"]
 
   let primary: GeminiModel
 
-  static let `default` = GeminiModelPreference(primary: .flash36)
+  static let `default` = GeminiModelPreference(primary: .hydrogen)
 
   var orderedModels: [GeminiModel] {
     switch primary {
+    case .hydrogen: return [.hydrogen, .flash38, .flash37, .flash36, .flash35, .flashLite35]
+    case .flash38: return [.flash38, .flash37, .flash36, .flash35, .flashLite35]
+    case .flash37: return [.flash37, .flash36, .flash35, .flashLite35]
     case .flash36: return [.flash36, .flash35, .flashLite35]
     case .flash35: return [.flash35, .flashLite35]
     case .flashLite35: return [.flashLite35]
@@ -45,6 +65,14 @@ struct GeminiModelPreference: Codable {
 
   var fallbackSummary: String {
     switch primary {
+    case .hydrogen:
+      return
+        "Falls back to 3.8 Flash, then 3.7 Flash, then 3.6 Flash, then 3.5 Flash, then 3.5 Flash-Lite if needed"
+    case .flash38:
+      return
+        "Falls back to 3.7 Flash, then 3.6 Flash, then 3.5 Flash, then 3.5 Flash-Lite if needed"
+    case .flash37:
+      return "Falls back to 3.6 Flash, then 3.5 Flash, then 3.5 Flash-Lite if needed"
     case .flash36:
       return "Falls back to 3.5 Flash, then 3.5 Flash-Lite if needed"
     case .flash35:
@@ -63,6 +91,9 @@ struct GeminiModelPreference: Codable {
 
     let preference = GeminiModelPreference.default
     preference.save(to: defaults)
+    for key in legacyStorageKeys {
+      defaults.removeObject(forKey: key)
+    }
     return preference
   }
 

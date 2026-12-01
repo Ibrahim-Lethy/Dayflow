@@ -21,7 +21,7 @@ extension GeminiDirectProvider {
     let maxRetries = 4
     var attempt = 0
     var lastError: Error?
-    var modelState = ModelRunState(models: modelPreference.orderedModels)
+    var modelState = ModelRunState(models: modelsToTry)
 
     while attempt < maxRetries {
       do {
@@ -48,6 +48,7 @@ extension GeminiDirectProvider {
           operation: "generateText", duration: requestDuration, status: httpResponse.statusCode)
 
         if httpResponse.statusCode >= 400 {
+          noteModelRefused(activeModel, status: httpResponse.statusCode, body: data)
           var errorMessage = "HTTP \(httpResponse.statusCode) error"
           if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let error = json["error"] as? [String: Any],
@@ -86,14 +87,12 @@ extension GeminiDirectProvider {
         lastError = error
         print("❌ generateText attempt \(attempt + 1) failed: \(error.localizedDescription)")
 
-        var appliedFallback = false
         if let nsError = error as NSError?,
           nsError.domain == "GeminiError",
           Self.capacityErrorCodes.contains(nsError.code),
           let transition = modelState.advance()
         {
 
-          appliedFallback = true
           let reason = fallbackReason(for: nsError.code)
           print("↔️ Switching to \(transition.to.rawValue) after \(nsError.code)")
 
@@ -108,26 +107,27 @@ extension GeminiDirectProvider {
                 "reason": reason,
               ])
           }
+
+          // Moving to the next model doesn't use up a retry, so every model in the chain gets tried.
+          continue
         }
 
-        if !appliedFallback {
-          let strategy = classifyError(error)
+        let strategy = classifyError(error)
 
-          // Check if we should retry
-          if strategy == .noRetry || attempt >= maxRetries - 1 {
-            print(
-              "🚫 Not retrying generateText: strategy=\(strategy), attempt=\(attempt + 1)/\(maxRetries)"
-            )
-            throw error
-          }
+        // Check if we should retry
+        if strategy == .noRetry || attempt >= maxRetries - 1 {
+          print(
+            "🚫 Not retrying generateText: strategy=\(strategy), attempt=\(attempt + 1)/\(maxRetries)"
+          )
+          throw error
+        }
 
-          // Apply appropriate delay based on error type
-          let delay = delayForStrategy(strategy, attempt: attempt)
-          if delay > 0 {
-            print(
-              "⏳ Waiting \(String(format: "%.1f", delay))s before retry (strategy: \(strategy))")
-            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-          }
+        // Apply appropriate delay based on error type
+        let delay = delayForStrategy(strategy, attempt: attempt)
+        if delay > 0 {
+          print(
+            "⏳ Waiting \(String(format: "%.1f", delay))s before retry (strategy: \(strategy))")
+          try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         }
       }
 

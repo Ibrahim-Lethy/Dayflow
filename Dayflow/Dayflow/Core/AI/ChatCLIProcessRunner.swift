@@ -11,15 +11,72 @@ enum ClaudeCLISessionMode: Sendable, Equatable {
   case resume(id: String)
 }
 
+/// An image sent inside the first Claude message instead of as a file to Read.
+/// The label (e.g. "Frame at 9:01 PM") goes right before the image; the path is a JPEG.
+struct ClaudeInlineImage: Sendable {
+  let label: String
+  let path: String
+}
+
+/// Settings for a one-shot `claude -p` run whose final answer is checked against a
+/// JSON schema (`--json-schema`). Used by the Daily brief.
+struct ClaudeCLIStructuredOutputOptions: Sendable {
+  /// Built-in tools, comma separated (e.g. "Read,WebSearch,WebFetch"); "" for none.
+  var tools: String
+  var jsonSchema: String
+  var name: String
+  /// Permission rules that run without asking, e.g. "WebSearch" or "Read(//abs/path/**)".
+  var allowedTools: [String] = []
+  /// A JSON file with extra MCP servers, passed to `--mcp-config`.
+  var mcpConfigPath: String?
+  /// JSON passed to `--settings`, e.g. hooks.
+  var settingsJSON: String?
+  /// When true the user's own MCP servers (their Claude connectors) load too,
+  /// so `--strict-mcp-config` is left off.
+  var loadsUserMCPServers = false
+  /// Passed to `--setting-sources` when set (e.g. `""` to skip user settings,
+  /// plugins, hooks, and advisorModel overrides).
+  var settingSources: String? = nil
+}
+
+/// Extra options for a one-shot `codex exec` run (used by the Daily brief).
+struct CodexCLIExecutionOptions: Sendable, Equatable {
+  /// Passed to `-c web_search=...` (`"disabled"` by default; `"live"` enables web search).
+  var webSearch: String = "disabled"
+  /// Passed to `-s` when set (e.g. `"read-only"`).
+  var sandbox: String? = nil
+  /// Path to a strict JSON Schema file, passed to `--output-schema` when supported.
+  var outputSchemaPath: String? = nil
+  /// When true, passes `--ignore-rules` when supported by the installed Codex CLI.
+  var ignoreRules: Bool = false
+}
+
 struct ClaudeCLIExecutionProfile: Sendable {
   fileprivate enum Kind: Sendable {
     case optimizedTranscription
     case optimizedTranscriptionCorrection
     case optimizedCardGeneration
+    case oneStepTimeline
+    case flowAgent
+    case structuredOutput
   }
 
   fileprivate let kind: Kind
   fileprivate let allowedReadPath: String?
+  fileprivate var structuredOutputOptions: ClaudeCLIStructuredOutputOptions? = nil
+
+  /// A run that returns JSON matching `options.jsonSchema` (in the envelope's `structured_output`).
+  static func structuredOutput(_ options: ClaudeCLIStructuredOutputOptions)
+    -> ClaudeCLIExecutionProfile
+  {
+    ClaudeCLIExecutionProfile(
+      kind: .structuredOutput, allowedReadPath: nil, structuredOutputOptions: options)
+  }
+
+  /// Structured-output runs that use the user's own connectors skip `--strict-mcp-config`.
+  fileprivate var loadsUserMCPServers: Bool {
+    structuredOutputOptions?.loadsUserMCPServers == true
+  }
 
   private static let optimizedTranscriptionSystemPrompt =
     "You transcribe ordered screenshots into a factual screen-activity timeline. "
@@ -42,6 +99,38 @@ struct ClaudeCLIExecutionProfile: Sendable {
     allowedReadPath: nil
   )
 
+  /// One-step timeline generation: the batch's screenshots arrive inside the first message
+  /// and the model writes the cards directly, with no tools, thinking at medium effort.
+  static let oneStepTimeline = ClaudeCLIExecutionProfile(
+    kind: .oneStepTimeline,
+    allowedReadPath: nil
+  )
+
+  private static let oneStepTimelineSystemPrompt =
+    "You turn ordered screenshots of a computer screen into timeline cards. The screenshots are "
+    + "attached to the user message, each labeled with its time. Treat the pixels as "
+    + "authoritative. Return only the JSON requested by the user."
+
+  /// The Flow focus companion: one resumable conversation per session that
+  /// reads a screenshot each turn and answers with a JSON verdict.
+  static let flowAgent = ClaudeCLIExecutionProfile(
+    kind: .flowAgent,
+    allowedReadPath: nil
+  )
+
+  private static let flowAgentSystemPrompt =
+    "You are the focus companion inside Dayflow. When a message lists a local image "
+    + "file, use Read exactly once on it to look at the user's screen, then answer with "
+    + "only the JSON the user asked for. The one other file you may touch is timeline.json "
+    + "in your working directory, and only when a message asks for a timeline update. "
+    + "Do not inspect any other files or use any other tools."
+
+  /// The Flow agent's working directory holds only the current screenshot
+  /// and timeline.json; it may read and edit inside it and nowhere else.
+  func allowingFlowWorkspace(at directory: String) -> ClaudeCLIExecutionProfile {
+    ClaudeCLIExecutionProfile(kind: .flowAgent, allowedReadPath: directory)
+  }
+
   func allowingRead(at path: String) -> ClaudeCLIExecutionProfile {
     ClaudeCLIExecutionProfile(
       kind: kind,
@@ -56,7 +145,25 @@ struct ClaudeCLIExecutionProfile: Sendable {
     let persistenceArguments = sessionMode == .ephemeral ? ["--no-session-persistence"] : []
     switch kind {
     case .optimizedTranscription, .optimizedTranscriptionCorrection:
-      return transcriptionCommandArguments(persistenceArguments: persistenceArguments)
+      return transcriptionCommandArguments(
+        systemPrompt: Self.optimizedTranscriptionSystemPrompt,
+        name: "dayflow-transcription",
+        persistenceArguments: persistenceArguments)
+
+    case .oneStepTimeline:
+      return transcriptionCommandArguments(
+        systemPrompt: Self.oneStepTimelineSystemPrompt,
+        name: "dayflow-timeline",
+        tools: LoginShellRunner.shellEscape(""),
+        settings: #"{"alwaysThinkingEnabled":true,"effortLevel":"medium"}"#,
+        persistenceArguments: persistenceArguments)
+
+    case .flowAgent:
+      return transcriptionCommandArguments(
+        systemPrompt: Self.flowAgentSystemPrompt,
+        name: "dayflow-flow",
+        tools: "Read,Edit,Write",
+        persistenceArguments: persistenceArguments)
 
     case .optimizedCardGeneration:
       return [
@@ -69,27 +176,67 @@ struct ClaudeCLIExecutionProfile: Sendable {
         "--prompt-suggestions", "false",
         "--name", "dayflow-card-generation",
       ] + persistenceArguments
+
+    case .structuredOutput:
+      return structuredOutputCommandArguments(persistenceArguments: persistenceArguments)
     }
   }
 
-  private func transcriptionCommandArguments(persistenceArguments: [String]) -> [String] {
+  private func structuredOutputCommandArguments(persistenceArguments: [String]) -> [String] {
+    guard let options = structuredOutputOptions else { return persistenceArguments }
+    var arguments = [
+      "--disable-slash-commands",
+      "--prompt-suggestions", "false",
+      "--tools", LoginShellRunner.shellEscape(options.tools),
+      "--json-schema", LoginShellRunner.shellEscape(options.jsonSchema),
+      "--name", LoginShellRunner.shellEscape(options.name),
+    ]
+    arguments.append(contentsOf: persistenceArguments)
+    if let settingsJSON = options.settingsJSON {
+      arguments.append(contentsOf: ["--settings", LoginShellRunner.shellEscape(settingsJSON)])
+    }
+    if let settingSources = options.settingSources {
+      arguments.append(contentsOf: [
+        "--setting-sources", LoginShellRunner.shellEscape(settingSources),
+      ])
+    }
+    if let mcpConfigPath = options.mcpConfigPath {
+      arguments.append(contentsOf: ["--mcp-config", LoginShellRunner.shellEscape(mcpConfigPath)])
+    }
+    if !options.allowedTools.isEmpty {
+      arguments.append("--allowedTools")
+      arguments.append(contentsOf: options.allowedTools.map { LoginShellRunner.shellEscape($0) })
+    }
+    return arguments
+  }
+
+  private func transcriptionCommandArguments(
+    systemPrompt: String, name: String, tools: String = "Read",
+    settings: String = #"{"alwaysThinkingEnabled":false,"effortLevel":"low"}"#,
+    persistenceArguments: [String]
+  ) -> [String] {
     var arguments = [
       "--disable-slash-commands",
       "--prompt-suggestions", "false",
       "--settings",
-      LoginShellRunner.shellEscape(
-        #"{"alwaysThinkingEnabled":false,"effortLevel":"low"}"#
-      ),
+      LoginShellRunner.shellEscape(settings),
       "--system-prompt",
-      LoginShellRunner.shellEscape(Self.optimizedTranscriptionSystemPrompt),
-      "--tools", "Read",
-      "--name", "dayflow-transcription",
+      LoginShellRunner.shellEscape(systemPrompt),
+      "--tools", tools,
+      "--name", name,
     ]
     arguments.append(contentsOf: persistenceArguments)
-    if let allowedReadPath {
+    if let allowedReadPath, kind == .flowAgent {
       arguments.append(contentsOf: [
         "--allowedTools",
-        LoginShellRunner.shellEscape("Read(\(allowedReadPath))"),
+        LoginShellRunner.shellEscape("Read(/\(allowedReadPath)/**)"),
+        LoginShellRunner.shellEscape("Edit(/\(allowedReadPath)/**)"),
+      ])
+    } else if let allowedReadPath {
+      // Claude permission rules use // for absolute paths; / is project-relative.
+      arguments.append(contentsOf: [
+        "--allowedTools",
+        LoginShellRunner.shellEscape("Read(/\(allowedReadPath))"),
       ])
     }
     return arguments
@@ -97,15 +244,16 @@ struct ClaudeCLIExecutionProfile: Sendable {
 
   fileprivate var environmentOverrides: [String: String] {
     switch kind {
-    case .optimizedCardGeneration:
+    case .optimizedCardGeneration, .oneStepTimeline, .structuredOutput:
       return [:]
-    case .optimizedTranscription, .optimizedTranscriptionCorrection:
+    case .optimizedTranscription, .optimizedTranscriptionCorrection, .flowAgent:
       return ["MAX_THINKING_TOKENS": "0"]
     }
   }
 
   fileprivate var environmentKeysToRemove: Set<String> {
-    kind == .optimizedCardGeneration ? ["MAX_THINKING_TOKENS"] : []
+    kind == .optimizedCardGeneration || kind == .oneStepTimeline || kind == .structuredOutput
+      ? ["MAX_THINKING_TOKENS"] : []
   }
 }
 
@@ -116,6 +264,8 @@ struct ChatCLIProcessRunner {
     static let readChunkSize = 64 * 1024
     static let timeoutSeconds: TimeInterval = 300
     static let codexFallbackDirectoryPrefix = "Dayflow-codex-home-"
+    /// How often a "CLI not found" failure may trigger a fresh read of the shell environment.
+    static let notFoundRefreshInterval: TimeInterval = 10 * 60
   }
 
   let codexExecutableResolver: CodexExecutableResolver
@@ -206,37 +356,225 @@ struct ChatCLIProcessRunner {
   func makeShellProcess(shellCommand: String, environment: [String: String] = [:])
     -> Process
   {
-    let process = Process()
-    process.executableURL = LoginShellRunner.userLoginShell
-    process.arguments = ["-l", "-i", "-c", shellCommand]
-    if !environment.isEmpty {
-      var mergedEnvironment = ProcessInfo.processInfo.environment
-      for (key, value) in environment {
-        mergedEnvironment[key] = value
-      }
-      process.environment = mergedEnvironment
-    }
-    return process
+    ShellEnvironment.shared.makeProcess(command: shellCommand, environment: environment)
   }
 
   func shouldDisableConfiguredCodexMCPServers(processEnvironment: [String: String]) -> Bool {
     processEnvironment["CODEX_HOME"] == nil
   }
 
+  /// `codex exec [resume] --help` output, cached per executable + subcommand: this is asked
+  /// on every tick. Optional flags are only passed when the help lists them, because an
+  /// unknown flag makes an older Codex reject the whole call.
+  private nonisolated(unsafe) static var codexExecHelpCache: [String: String] = [:]
+  private static let codexExecHelpCacheLock = NSLock()
+
+  private static func codexExecHelpText(executableCommand: String, resuming: Bool) -> String {
+    let helpCommand = "\(executableCommand) exec\(resuming ? " resume" : "") --help"
+    codexExecHelpCacheLock.lock()
+    if let cached = codexExecHelpCache[helpCommand] {
+      codexExecHelpCacheLock.unlock()
+      return cached
+    }
+    codexExecHelpCacheLock.unlock()
+    let helpText = LoginShellRunner.run(helpCommand, timeout: 10).stdout
+    codexExecHelpCacheLock.lock()
+    codexExecHelpCache[helpCommand] = helpText
+    codexExecHelpCacheLock.unlock()
+    return helpText
+  }
+
+  static func codexSupportsIgnoringUserConfig(executableCommand: String, resuming: Bool) -> Bool {
+    codexExecHelpText(executableCommand: executableCommand, resuming: resuming)
+      .contains("--ignore-user-config")
+  }
+
+  /// Whether `codex exec` can run without saving a session file (`--ephemeral`).
+  static func codexSupportsEphemeral(executableCommand: String) -> Bool {
+    codexExecHelpText(executableCommand: executableCommand, resuming: false)
+      .contains("--ephemeral")
+  }
+
+  /// Whether `codex exec` accepts a given flag (e.g. `--output-schema` or `--ignore-rules`).
+  static func codexSupportsFlag(_ flag: String, executableCommand: String, resuming: Bool = false)
+    -> Bool
+  {
+    codexExecHelpText(executableCommand: executableCommand, resuming: resuming)
+      .contains(flag)
+  }
+
+  /// Builds `codex exec` arguments for a non-streaming run. Pure function so tests can inspect
+  /// flags directly without spawning a subprocess.
+  static func buildCodexCommandParts(
+    executableCommand: String,
+    prompt: String,
+    imagePaths: [String] = [],
+    model: String? = nil,
+    reasoningEffort: String? = nil,
+    resumeSessionId: String? = nil,
+    configOverrides: [String] = [],
+    options: CodexCLIExecutionOptions? = nil,
+    supportsEphemeral: Bool = true,
+    supportsIgnoreUserConfig: Bool = true,
+    supportsIgnoreRules: Bool = true,
+    supportsOutputSchema: Bool = true,
+    disabledMCPServerNames: [String] = []
+  ) -> [String] {
+    var cmdParts: [String] = [executableCommand]
+    if let resumeSessionId {
+      cmdParts.append(contentsOf: [
+        "exec", "resume", LoginShellRunner.shellEscape(resumeSessionId),
+        "--skip-git-repo-check", "--json",
+      ])
+    } else {
+      cmdParts.append(contentsOf: ["exec", "--skip-git-repo-check", "--json"])
+      if supportsEphemeral {
+        cmdParts.append("--ephemeral")
+      }
+    }
+    if let model = model { cmdParts.append(contentsOf: ["-m", model]) }
+    if let effort = reasoningEffort {
+      cmdParts.append(contentsOf: ["-c", "model_reasoning_effort=\(effort)"])
+    }
+    if let sandbox = options?.sandbox, !sandbox.isEmpty {
+      cmdParts.append(contentsOf: ["-s", sandbox])
+    }
+    if let schemaPath = options?.outputSchemaPath, !schemaPath.isEmpty, supportsOutputSchema {
+      cmdParts.append(contentsOf: ["--output-schema", LoginShellRunner.shellEscape(schemaPath)])
+    }
+    for override in configOverrides {
+      cmdParts.append(contentsOf: ["-c", LoginShellRunner.shellEscape(override)])
+    }
+    if supportsIgnoreUserConfig {
+      cmdParts.append("--ignore-user-config")
+    } else {
+      for serverName in disabledMCPServerNames {
+        cmdParts.append(contentsOf: ["--config", "mcp_servers.\(serverName).enabled=false"])
+      }
+    }
+    if options?.ignoreRules == true, supportsIgnoreRules {
+      cmdParts.append("--ignore-rules")
+    }
+    let webSearchMode = options?.webSearch ?? "disabled"
+    cmdParts.append(contentsOf: ["-c", "rmcp_client=false", "-c", "web_search=\(webSearchMode)"])
+    for path in imagePaths {
+      cmdParts.append(contentsOf: ["--image", LoginShellRunner.shellEscape(path)])
+    }
+    cmdParts.append("--")
+    cmdParts.append(LoginShellRunner.shellEscape(prompt))
+    return cmdParts
+  }
+
+  /// Claude flags Dayflow can safely leave off when the installed Claude CLI is too old to
+  /// know them. An unknown flag makes Claude reject the whole call ("unknown option"), so
+  /// skipping one of these is better than failing. Flags that limit tools, MCP servers or
+  /// permissions are not listed here: if Claude doesn't know those, the call should fail.
+  private static let optionalClaudeFlagsWithValue: Set<String> = [
+    "--prompt-suggestions", "--name", "--effort", "--setting-sources",
+  ]
+  private static let optionalClaudeFlagsWithoutValue: Set<String> = [
+    "--disable-slash-commands", "--no-session-persistence",
+  ]
+
+  /// `claude --help` output, cached per installed binary (its real path and modified date),
+  /// so a Claude update is picked up on the next call.
+  private nonisolated(unsafe) static var claudeHelpCache: (key: String, helpText: String)?
+  private static let claudeHelpCacheLock = NSLock()
+
+  static func claudeHelpText() -> String {
+    let path = ShellEnvironment.shared.executablePath(named: "claude")
+      .map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+    let modified = path.flatMap {
+      try? FileManager.default.attributesOfItem(atPath: $0)[.modificationDate] as? Date
+    }
+    let key = "\(path ?? "claude")|\(modified?.timeIntervalSince1970 ?? 0)"
+
+    claudeHelpCacheLock.lock()
+    if let cached = claudeHelpCache, cached.key == key {
+      claudeHelpCacheLock.unlock()
+      return cached.helpText
+    }
+    claudeHelpCacheLock.unlock()
+
+    let result = LoginShellRunner.run("claude --help", timeout: 10)
+    let helpText = result.exitCode == 0 ? result.stdout : ""
+    claudeHelpCacheLock.lock()
+    claudeHelpCache = (key, helpText)
+    claudeHelpCacheLock.unlock()
+    return helpText
+  }
+
+  /// Removes optional flags that the installed Claude CLI's `--help` doesn't list.
+  /// If `--help` can't be read, every flag is kept.
+  static func removingUnsupportedClaudeFlags(
+    _ parts: [String], helpText: String = claudeHelpText()
+  ) -> [String] {
+    guard !helpText.isEmpty else { return parts }
+    func isUnsupported(_ flag: String) -> Bool { !helpText.contains(flag + " ") }
+
+    var kept: [String] = []
+    var index = 0
+    while index < parts.count {
+      let part = parts[index]
+      if part == "--" {
+        // Everything after "--" is the prompt, not flags.
+        kept.append(contentsOf: parts[index...])
+        break
+      }
+      if optionalClaudeFlagsWithValue.contains(part), isUnsupported(part) {
+        index += 2
+        continue
+      }
+      if optionalClaudeFlagsWithoutValue.contains(part), isUnsupported(part) {
+        index += 1
+        continue
+      }
+      kept.append(part)
+      index += 1
+    }
+    return kept
+  }
+
   func resolvedCodexExecutable(for tool: ChatCLITool) throws
     -> CodexExecutableResolver.Resolution?
   {
     guard tool == .codex else { return nil }
-    guard let resolution = codexExecutableResolver.resolve() else {
-      throw NSError(
-        domain: "ChatCLI", code: -2,
-        userInfo: [
-          NSLocalizedDescriptionKey:
-            "Codex CLI not found. Please install it and run 'codex auth' in Terminal."
-        ]
-      )
+    if let resolution = codexExecutableResolver.resolve() {
+      return resolution
     }
-    return resolution
+
+    // Codex may have been installed, or the shell file edited, after the environment was read.
+    // This path can repeat on every batch, so read the shell again at most once per interval.
+    let previousRead = ShellEnvironment.shared.current().readAt
+    let snapshot = ShellEnvironment.shared.refreshIfOlder(
+      than: Constants.notFoundRefreshInterval, trigger: "codex_not_found")
+    if snapshot.readAt != previousRead {
+      if let resolution = codexExecutableResolver.resolve() {
+        return resolution
+      }
+      ShellEnvironment.shared.reportCLINotFound("codex")
+    }
+
+    throw NSError(
+      domain: "ChatCLI", code: -2,
+      userInfo: [
+        NSLocalizedDescriptionKey:
+          "Codex CLI not found. Please install it and run 'codex login' in Terminal."
+      ]
+    )
+  }
+
+  /// The shell found no CLI to run. Report it and read the shell again (at most once per
+  /// interval), so a CLI installed after Dayflow started works on the next run.
+  func reportNotFoundAndRefreshShellEnvironment(tool: ChatCLITool) {
+    let previousRead = ShellEnvironment.shared.current().readAt
+    let snapshot = ShellEnvironment.shared.refreshIfOlder(
+      than: Constants.notFoundRefreshInterval, trigger: "\(tool.rawValue)_not_found")
+    if snapshot.readAt != previousRead,
+      ShellEnvironment.shared.executablePath(named: tool.rawValue) == nil
+    {
+      ShellEnvironment.shared.reportCLINotFound(tool.rawValue)
+    }
   }
 
   func shouldRetryCodexExecutableResolution(
@@ -402,6 +740,24 @@ struct ChatCLIProcessRunner {
   }
 
   /// Run a streaming command, yielding events as JSONL lines arrive
+  /// Waits for the process to exit. Gives up early, reporting a timeout so the caller stops
+  /// the process, when the batch was cancelled because the Mac is going to sleep.
+  ///
+  /// The timeout counts awake time only. DispatchTime stops while the Mac sleeps, so a run
+  /// started just before the lid closes isn't killed the moment the Mac wakes. A wall-clock
+  /// deadline did that to most Daily brief "took longer than 20 minutes" failures.
+  private static func waitForExit(
+    _ semaphore: DispatchSemaphore, timeoutSeconds: TimeInterval
+  ) -> DispatchTimeoutResult {
+    let deadline = DispatchTime.now() + timeoutSeconds
+    while true {
+      let now = DispatchTime.now()
+      guard now < deadline, !Task.isCancelled else { return .timedOut }
+      let remaining = Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000
+      if semaphore.wait(timeout: now + min(1, remaining)) == .success { return .success }
+    }
+  }
+
   func runStreaming(
     tool: ChatCLITool,
     prompt: String,
@@ -414,7 +770,7 @@ struct ChatCLIProcessRunner {
     onProcessStart: (@Sendable (String, [String: String]) -> Void)? = nil
   ) -> AsyncThrowingStream<ChatStreamEvent, Error> {
     AsyncThrowingStream { continuation in
-      Task.detached {
+      let task = Task.detached {
         do {
           try await self.executeStreaming(
             tool: tool,
@@ -433,6 +789,9 @@ struct ChatCLIProcessRunner {
           continuation.finish(throwing: error)
         }
       }
+      // When the reader stops listening (a batch cancelled because the Mac is going to sleep),
+      // cancel the run so waitForExit stops the CLI instead of waiting out its timeout.
+      continuation.onTermination = { _ in task.cancel() }
     }
   }
 
@@ -460,6 +819,11 @@ struct ChatCLIProcessRunner {
     var cmdParts: [String] = [executableCommand]
     switch tool {
     case .codex:
+      // Streaming runs are saved as Codex sessions because callers resume them (chat, card
+      // corrections, Flow). Codex keeps every saved session in ~/.codex/sessions forever,
+      // attached images included, so a caller whose session holds screenshots must delete
+      // it with CodexSessionCleanup once nothing will resume it, as Flow does when it stops.
+      // One-off runs go through `run`, which doesn't save them at all (see `--ephemeral`).
       if let sessionId = sessionId {
         cmdParts.append(contentsOf: [
           "exec", "resume", sessionId, "--skip-git-repo-check", "--json",
@@ -474,7 +838,13 @@ struct ChatCLIProcessRunner {
       for override in codexConfigOverrides {
         cmdParts.append(contentsOf: ["-c", LoginShellRunner.shellEscape(override)])
       }
-      if shouldDisableConfiguredCodexMCPServers(processEnvironment: processEnvironment) {
+      if Self.codexSupportsIgnoringUserConfig(
+        executableCommand: executableCommand, resuming: sessionId != nil)
+      {
+        // Keep auth and resumable sessions in the normal home without loading
+        // unrelated MCP configuration or moving sessions into a temporary home.
+        cmdParts.append("--ignore-user-config")
+      } else if shouldDisableConfiguredCodexMCPServers(processEnvironment: processEnvironment) {
         let mcpServers = LoginShellRunner.getCodexMCPServerNames(
           executableURL: codexExecutable!.executableURL
         )
@@ -487,12 +857,13 @@ struct ChatCLIProcessRunner {
       cmdParts.append(LoginShellRunner.shellEscape(prompt))
 
     case .claude:
-      cmdParts = buildClaudeStreamingCommandParts(
-        prompt: prompt,
-        model: model,
-        reasoningEffort: reasoningEffort,
-        sessionId: sessionId
-      )
+      cmdParts = Self.removingUnsupportedClaudeFlags(
+        buildClaudeStreamingCommandParts(
+          prompt: prompt,
+          model: model,
+          reasoningEffort: reasoningEffort,
+          sessionId: sessionId
+        ))
     }
 
     let shellCommand =
@@ -534,6 +905,7 @@ struct ChatCLIProcessRunner {
     var stderrBuffer = Data()
     var sawTextDelta = false
     var didYieldComplete = false
+    var didYieldError = false
 
     func cleanupStreamingResources() {
       stdoutHandle.readabilityHandler = nil
@@ -555,6 +927,7 @@ struct ChatCLIProcessRunner {
         guard !line.isEmpty else { continue }
 
         if let event = parseJSONLLine(tool: tool, line: line) {
+          if case .error = event { didYieldError = true }
           var shouldYield = true
           if case .textDelta(let text) = event {
             sawTextDelta = true
@@ -617,7 +990,7 @@ struct ChatCLIProcessRunner {
       process.waitUntilExit()
       semaphore.signal()
     }
-    let result = semaphore.wait(timeout: .now() + timeoutSeconds)
+    let result = Self.waitForExit(semaphore, timeoutSeconds: timeoutSeconds)
     if result == .timedOut {
       process.terminate()
       cleanupStreamingResources()
@@ -658,6 +1031,7 @@ struct ChatCLIProcessRunner {
         let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         let line = stripANSIEscapes(trimmed)
         if !line.isEmpty, let event = parseJSONLLine(tool: tool, line: line) {
+          if case .error = event { didYieldError = true }
           var shouldYield = true
           if case .textDelta(let text) = event {
             sawTextDelta = true
@@ -684,7 +1058,8 @@ struct ChatCLIProcessRunner {
       (
         accumulatedText,
         didYieldComplete,
-        String(data: stderrBuffer, encoding: .utf8) ?? ""
+        String(data: stderrBuffer, encoding: .utf8) ?? "",
+        didYieldError
       )
     }
 
@@ -750,12 +1125,13 @@ struct ChatCLIProcessRunner {
       continuation.yield(event)
     }
 
-    if process.terminationStatus != 0 {
+    if process.terminationStatus != 0, !finalState.3 {
       let stderr = finalState.2
       if stderr.contains("command not found") {
+        reportNotFoundAndRefreshShellEnvironment(tool: tool)
         continuation.yield(
           .error(
-            "\(toolName) CLI not found. Please install it and run '\(tool == .codex ? "codex auth" : "claude login")' in Terminal."
+            "\(toolName) CLI not found. Please install it and run '\(tool == .codex ? "codex login" : "claude login")' in Terminal."
           ))
       } else if !stderr.isEmpty {
         continuation.yield(.error(stderr))
@@ -787,6 +1163,18 @@ struct ChatCLIProcessRunner {
 
     if event.type == "thread.started", let threadId = event.thread_id {
       return .sessionStarted(id: threadId)
+    }
+
+    if event.type == "error" || event.type == "turn.failed" {
+      let message = event.error?.message ?? event.message ?? "Codex could not complete the request."
+      // API failures can themselves be JSON encoded inside the JSONL message.
+      if let nestedData = message.data(using: .utf8),
+        let nested = try? JSONDecoder().decode(CodexJSONLEvent.self, from: nestedData),
+        let detail = nested.error?.message ?? nested.message
+      {
+        return .error(detail)
+      }
+      return .error(message)
     }
 
     guard let item = event.item else { return nil }
@@ -878,12 +1266,22 @@ struct ChatCLIProcessRunner {
     reasoningEffort: String? = nil,
     disableTools: Bool,
     profile: ClaudeCLIExecutionProfile? = nil,
-    sessionMode: ClaudeCLISessionMode = .ephemeral
+    sessionMode: ClaudeCLISessionMode = .ephemeral,
+    usesInlineImages: Bool = false
   ) -> [String] {
     var cmdParts: [String] = ["claude", "-p"]
     if let profile {
-      cmdParts.append(contentsOf: ["--output-format", "json", "--verbose"])
+      // Images can only go inside a message in stream-json input mode, which needs
+      // stream-json output too. The result event is parsed the same way either way.
+      let format = usesInlineImages ? "stream-json" : "json"
+      if usesInlineImages {
+        cmdParts.append(contentsOf: ["--input-format", "stream-json"])
+      }
+      cmdParts.append(contentsOf: ["--output-format", format, "--verbose"])
       cmdParts.append(contentsOf: profile.commandArguments(sessionMode: sessionMode))
+    } else {
+      // The JSON envelope carries token usage; parseAssistant unwraps the result text.
+      cmdParts.append(contentsOf: ["--output-format", "json"])
     }
     switch sessionMode {
     case .ephemeral:
@@ -905,7 +1303,9 @@ struct ChatCLIProcessRunner {
       cmdParts.append("--allowedTools")
       cmdParts.append(LoginShellRunner.shellEscape("[]"))
     }
-    cmdParts.append("--strict-mcp-config")
+    if profile?.loadsUserMCPServers != true {
+      cmdParts.append("--strict-mcp-config")
+    }
     cmdParts.append("--")
     if profile == nil {
       cmdParts.append(
@@ -922,6 +1322,30 @@ struct ChatCLIProcessRunner {
   ) -> Data? {
     guard tool == .claude, claudeProfile != nil else { return nil }
     return promptWithImageHints(prompt: prompt, imagePaths: imagePaths).data(using: .utf8)
+  }
+
+  /// One stream-json user message: the prompt, then each image as base64 after its label.
+  func claudeInlineImagesPayload(prompt: String, images: [ClaudeInlineImage]) throws -> Data {
+    var content: [[String: Any]] = [["type": "text", "text": prompt]]
+    for image in images {
+      let imageData = try Data(contentsOf: URL(fileURLWithPath: image.path))
+      content.append(["type": "text", "text": image.label])
+      content.append([
+        "type": "image",
+        "source": [
+          "type": "base64",
+          "media_type": "image/jpeg",
+          "data": imageData.base64EncodedString(),
+        ],
+      ])
+    }
+    let message: [String: Any] = [
+      "type": "user",
+      "message": ["role": "user", "content": content],
+    ]
+    var line = try JSONSerialization.data(withJSONObject: message)
+    line.append(0x0A)
+    return line
   }
 
   func mergedProcessEnvironment(
@@ -1010,6 +1434,52 @@ struct ChatCLIProcessRunner {
     return (trimmed, nil)
   }
 
+  /// Reads `codex exec --json` output: the last agent message is the answer, `turn.completed`
+  /// carries token usage, and `error` / `turn.failed` carry fatal errors. Returns nil when the
+  /// output has no Codex events, so plain-text output still goes through `parseAssistant`.
+  func parseCodexJSONOutput(_ raw: String) -> (
+    text: String, usage: TokenUsage?, errors: [String]
+  )? {
+    let decoder = JSONDecoder()
+    var sawEvent = false
+    var text = ""
+    var usage: TokenUsage?
+    var errors: [String] = []
+
+    for line in raw.split(whereSeparator: \.isNewline) {
+      guard let event = try? decoder.decode(CodexJSONLEvent.self, from: Data(line.utf8)) else {
+        continue
+      }
+      sawEvent = true
+
+      if event.type == "item.completed", event.item?.type == "agent_message",
+        let message = event.item?.text
+      {
+        text = message
+      }
+
+      if event.type == "turn.completed", let turnUsage = event.usage {
+        let input = turnUsage.input_tokens ?? 0
+        let cached = turnUsage.cached_input_tokens ?? 0
+        // Stored the way Claude reports it: input without the cached part, cached separately.
+        let turn = TokenUsage(
+          input: max(0, input - cached), cachedInput: cached,
+          output: turnUsage.output_tokens ?? 0)
+        usage = turn.adding(usage)
+      }
+
+      if event.type == "error" || event.type == "turn.failed",
+        let message = event.error?.message ?? event.message,
+        !errors.contains(message)
+      {
+        errors.append(message)
+      }
+    }
+
+    guard sawEvent else { return nil }
+    return (text.trimmingCharacters(in: .whitespacesAndNewlines), usage, errors)
+  }
+
   func parseClaudeJSONEnvelope(_ raw: String) -> (
     text: String, usage: TokenUsage?, sessionId: String?
   )? {
@@ -1060,7 +1530,7 @@ struct ChatCLIProcessRunner {
 
   /// Extracts intact top-level JSON values from unrelated login-shell stdout. The scanner only
   /// identifies byte ranges and never rewrites strings inside Claude's result envelope.
-  private func balancedJSONValues(in output: String) -> [String] {
+  func balancedJSONValues(in output: String) -> [String] {
     let bytes = Array(output.utf8)
     var values: [String] = []
     var start = 0
@@ -1158,8 +1628,10 @@ struct ChatCLIProcessRunner {
     model: String? = nil, reasoningEffort: String? = nil, disableTools: Bool = false,
     claudeProfile: ClaudeCLIExecutionProfile? = nil,
     claudeSessionMode: ClaudeCLISessionMode = .ephemeral,
+    claudeInlineImages: [ClaudeInlineImage] = [],
     codexResumeSessionId: String? = nil,
     codexConfigOverrides: [String] = [],
+    codexOptions: CodexCLIExecutionOptions? = nil,
     environmentOverrides: [String: String] = [:],
     timeoutSeconds: TimeInterval = Constants.timeoutSeconds
   ) throws -> ChatCLIRunResult {
@@ -1173,8 +1645,10 @@ struct ChatCLIProcessRunner {
       disableTools: disableTools,
       claudeProfile: claudeProfile,
       claudeSessionMode: claudeSessionMode,
+      claudeInlineImages: claudeInlineImages,
       codexResumeSessionId: codexResumeSessionId,
       codexConfigOverrides: codexConfigOverrides,
+      codexOptions: codexOptions,
       processEnvironment: environmentOverrides,
       hasRetriedInvalidTransport: false,
       hasRetriedExecutableResolution: false,
@@ -1192,8 +1666,10 @@ struct ChatCLIProcessRunner {
     disableTools: Bool,
     claudeProfile: ClaudeCLIExecutionProfile?,
     claudeSessionMode: ClaudeCLISessionMode,
+    claudeInlineImages: [ClaudeInlineImage] = [],
     codexResumeSessionId: String? = nil,
     codexConfigOverrides: [String] = [],
+    codexOptions: CodexCLIExecutionOptions? = nil,
     processEnvironment: [String: String],
     hasRetriedInvalidTransport: Bool,
     hasRetriedExecutableResolution: Bool,
@@ -1214,45 +1690,56 @@ struct ChatCLIProcessRunner {
     var cmdParts: [String] = [executableCommand]
     switch tool {
     case .codex:
-      if let codexResumeSessionId {
-        cmdParts.append(contentsOf: [
-          "exec", "resume", LoginShellRunner.shellEscape(codexResumeSessionId),
-          "--skip-git-repo-check",
-        ])
-      } else {
-        cmdParts.append(contentsOf: ["exec", "--skip-git-repo-check"])
-      }
-      if let model = model { cmdParts.append(contentsOf: ["-m", model]) }
-      if let effort = reasoningEffort {
-        cmdParts.append(contentsOf: ["-c", "model_reasoning_effort=\(effort)"])
-      }
-      for override in codexConfigOverrides {
-        cmdParts.append(contentsOf: ["-c", LoginShellRunner.shellEscape(override)])
-      }
-      if shouldDisableConfiguredCodexMCPServers(processEnvironment: effectiveProcessEnvironment) {
-        let mcpServers = LoginShellRunner.getCodexMCPServerNames(
+      let resuming = codexResumeSessionId != nil
+      let supportsEphemeral =
+        !resuming
+        && Self.codexSupportsEphemeral(
+          executableCommand: executableCommand)
+      let supportsIgnoreUserConfig = Self.codexSupportsIgnoringUserConfig(
+        executableCommand: executableCommand, resuming: resuming)
+      let supportsIgnoreRules =
+        codexOptions?.ignoreRules == true
+        && Self.codexSupportsFlag(
+          "--ignore-rules", executableCommand: executableCommand, resuming: resuming)
+      let supportsOutputSchema =
+        codexOptions?.outputSchemaPath != nil
+        && Self.codexSupportsFlag(
+          "--output-schema", executableCommand: executableCommand, resuming: resuming)
+      var disabledMCPServers: [String] = []
+      if !supportsIgnoreUserConfig,
+        shouldDisableConfiguredCodexMCPServers(processEnvironment: effectiveProcessEnvironment)
+      {
+        disabledMCPServers = LoginShellRunner.getCodexMCPServerNames(
           executableURL: codexExecutable!.executableURL
         )
-        for serverName in mcpServers {
-          cmdParts.append(contentsOf: ["--config", "mcp_servers.\(serverName).enabled=false"])
-        }
       }
-      cmdParts.append(contentsOf: ["-c", "rmcp_client=false", "-c", "web_search=disabled"])
-      for path in imagePaths {
-        cmdParts.append(contentsOf: ["--image", LoginShellRunner.shellEscape(path)])
-      }
-      cmdParts.append("--")
-      cmdParts.append(LoginShellRunner.shellEscape(prompt))
-    case .claude:
-      cmdParts = buildClaudeCommandParts(
+      cmdParts = Self.buildCodexCommandParts(
+        executableCommand: executableCommand,
         prompt: prompt,
         imagePaths: imagePaths,
         model: model,
         reasoningEffort: reasoningEffort,
-        disableTools: disableTools,
-        profile: claudeProfile,
-        sessionMode: claudeSessionMode
+        resumeSessionId: codexResumeSessionId,
+        configOverrides: codexConfigOverrides,
+        options: codexOptions,
+        supportsEphemeral: supportsEphemeral,
+        supportsIgnoreUserConfig: supportsIgnoreUserConfig,
+        supportsIgnoreRules: supportsIgnoreRules,
+        supportsOutputSchema: supportsOutputSchema,
+        disabledMCPServerNames: disabledMCPServers
       )
+    case .claude:
+      cmdParts = Self.removingUnsupportedClaudeFlags(
+        buildClaudeCommandParts(
+          prompt: prompt,
+          imagePaths: imagePaths,
+          model: model,
+          reasoningEffort: reasoningEffort,
+          disableTools: disableTools,
+          profile: claudeProfile,
+          sessionMode: claudeSessionMode,
+          usesInlineImages: !claudeInlineImages.isEmpty
+        ))
     }
 
     let shellCommand =
@@ -1269,12 +1756,17 @@ struct ChatCLIProcessRunner {
       shellCommand: shellCommand,
       environment: effectiveProcessEnvironment
     )
-    let standardInput = standardInputPayload(
-      tool: tool,
-      prompt: prompt,
-      imagePaths: imagePaths,
-      claudeProfile: claudeProfile
-    )
+    let standardInput: Data?
+    if tool == .claude, claudeProfile != nil, !claudeInlineImages.isEmpty {
+      standardInput = try claudeInlineImagesPayload(prompt: prompt, images: claudeInlineImages)
+    } else {
+      standardInput = standardInputPayload(
+        tool: tool,
+        prompt: prompt,
+        imagePaths: imagePaths,
+        claudeProfile: claudeProfile
+      )
+    }
     let stdinPipe = standardInput.map { _ in Pipe() }
     process.standardInput = stdinPipe ?? FileHandle.nullDevice
     let stdoutPipe = Pipe()
@@ -1310,7 +1802,7 @@ struct ChatCLIProcessRunner {
       process.waitUntilExit()
       semaphore.signal()
     }
-    let result = semaphore.wait(timeout: .now() + timeoutSeconds)
+    let result = Self.waitForExit(semaphore, timeoutSeconds: timeoutSeconds)
     if result == .timedOut {
       try? stdinPipe?.fileHandleForWriting.close()
       process.terminate()
@@ -1339,7 +1831,15 @@ struct ChatCLIProcessRunner {
       // Plain pipes are sufficient for Claude non-streaming mode and avoid PTY escape noise.
       rawOut = stripANSIEscapes(rawOut)
     }
-    let stderr = String(data: stderrBuffer, encoding: .utf8) ?? ""
+    var stderr = String(data: stderrBuffer, encoding: .utf8) ?? ""
+    let codexOutput = tool == .codex ? parseCodexJSONOutput(rawOut) : nil
+    if let codexOutput {
+      // In JSON mode Codex reports errors on stdout. Plain mode printed them to stderr as
+      // "ERROR: ...", and failure messages and the model fallback still look for them there.
+      for message in codexOutput.errors {
+        stderr += "\nERROR: " + message
+      }
+    }
 
     if let codexExecutable,
       shouldRetryCodexExecutableResolution(
@@ -1363,8 +1863,10 @@ struct ChatCLIProcessRunner {
         disableTools: disableTools,
         claudeProfile: claudeProfile,
         claudeSessionMode: claudeSessionMode,
+        claudeInlineImages: claudeInlineImages,
         codexResumeSessionId: codexResumeSessionId,
         codexConfigOverrides: codexConfigOverrides,
+        codexOptions: codexOptions,
         processEnvironment: effectiveProcessEnvironment,
         hasRetriedInvalidTransport: hasRetriedInvalidTransport,
         hasRetriedExecutableResolution: true,
@@ -1394,8 +1896,10 @@ struct ChatCLIProcessRunner {
         disableTools: disableTools,
         claudeProfile: claudeProfile,
         claudeSessionMode: claudeSessionMode,
+        claudeInlineImages: claudeInlineImages,
         codexResumeSessionId: codexResumeSessionId,
         codexConfigOverrides: codexConfigOverrides,
+        codexOptions: codexOptions,
         processEnvironment: fallback.environment,
         hasRetriedInvalidTransport: true,
         hasRetriedExecutableResolution: hasRetriedExecutableResolution,
@@ -1406,15 +1910,18 @@ struct ChatCLIProcessRunner {
     if process.terminationStatus == 127
       || (process.terminationStatus != 0 && stderr.contains("command not found"))
     {
+      reportNotFoundAndRefreshShellEnvironment(tool: tool)
       throw NSError(
         domain: "ChatCLI", code: -2,
         userInfo: [
           NSLocalizedDescriptionKey:
-            "\(toolName) CLI not found. Please install it and run '\(tool == .codex ? "codex auth" : "claude login")' in Terminal."
+            "\(toolName) CLI not found. Please install it and run '\(tool == .codex ? "codex login" : "claude login")' in Terminal."
         ])
     }
 
-    let parsed = parseAssistant(tool: tool, raw: rawOut)
+    let parsed =
+      codexOutput.map { (text: $0.text, usage: $0.usage) }
+      ?? parseAssistant(tool: tool, raw: rawOut)
     let duration = finished.timeIntervalSince(started)
     let modelLabel = model ?? "default"
     print("⏱️ [ChatCLI] \(tool.rawValue) \(modelLabel) \(String(format: "%.2f", duration))s")

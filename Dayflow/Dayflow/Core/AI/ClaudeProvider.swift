@@ -28,11 +28,12 @@ final class ClaudeProvider: AgentCLISupporting {
     reasoningEffort: String?,
     profile: ClaudeCLIExecutionProfile,
     sessionMode: ClaudeCLISessionMode,
+    inlineImages: [ClaudeInlineImage] = [],
     environmentOverrides: [String: String] = [:]
   ) async throws -> ChatCLIRunResult {
     let runner = runner
     let workingDirectory = config.workingDirectory
-    return try await Task.detached(priority: .utility) {
+    let task = Task.detached(priority: .utility) {
       try runner.run(
         tool: .claude,
         prompt: prompt,
@@ -43,9 +44,17 @@ final class ClaudeProvider: AgentCLISupporting {
         disableTools: false,
         claudeProfile: profile,
         claudeSessionMode: sessionMode,
+        claudeInlineImages: inlineImages,
         environmentOverrides: environmentOverrides
       )
-    }.value
+    }
+    // A detached task doesn't see its caller being cancelled (the batch stopping because the
+    // Mac is going to sleep), so pass the cancellation on and let the runner stop the CLI.
+    return try await withTaskCancellationHandler {
+      try await task.value
+    } onCancel: {
+      task.cancel()
+    }
   }
 
   static func combinedTokenUsage(_ first: TokenUsage?, _ second: TokenUsage?) -> TokenUsage? {
@@ -55,14 +64,11 @@ final class ClaudeProvider: AgentCLISupporting {
 
   func validateSuccessfulClaudeProcess(_ run: ChatCLIRunResult) throws {
     guard run.exitCode == 0 else {
-      let message = run.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
       throw NSError(
         domain: "ClaudeProvider",
         code: Int(run.exitCode),
         userInfo: [
-          NSLocalizedDescriptionKey: message.isEmpty
-            ? "Claude CLI exited with code \(run.exitCode)"
-            : message
+          NSLocalizedDescriptionKey: run.failureMessage(toolName: "Claude CLI")
         ]
       )
     }

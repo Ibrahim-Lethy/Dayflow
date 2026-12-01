@@ -18,6 +18,13 @@ struct ReleaseNoteCTA {
   let url: String
 }
 
+/// Asks the user to star Dayflow on GitHub. Stars in place through `gh` when it's
+/// installed and logged in, otherwise opens the repo in the browser.
+struct ReleaseNoteGitHubStar {
+  let title: String
+  let description: String
+}
+
 struct ReleaseNoteSocialPreview {
   let authorName: String
   let authorHandle: String
@@ -42,6 +49,7 @@ struct ReleaseNote: Identifiable {
   let previewImageNames: [String]
   let betaSignup: ReleaseNoteBetaSignup?
   let cta: ReleaseNoteCTA?
+  let githubStar: ReleaseNoteGitHubStar?
   let showsWeeklyFeedbackSurvey: Bool
 
   // Helper to compare semantic versions
@@ -74,11 +82,11 @@ enum WhatsNewWeeklyFeedback: String, CaseIterable, Identifiable {
   var title: String {
     switch self {
     case .valuable:
-      return "It feels valuable"
+      return String(localized: "It feels valuable")
     case .usefulNeedsWork:
-      return "Useful, but needs work"
+      return String(localized: "Useful, but needs work")
     case .notUsefulYet:
-      return "Not useful yet"
+      return String(localized: "Not useful yet")
     }
   }
 }
@@ -89,23 +97,33 @@ enum WhatsNewConfiguration {
   private static let seenKey = "lastSeenWhatsNewVersion"
 
   /// Override with the specific release number you want to show.
-  private static let versionOverride: String? = "2.1.0"
+  private static let versionOverride: String? = "2.9.0"
 
   /// Update this content before shipping each release. Return nil to disable the modal entirely.
   static var configuredRelease: ReleaseNote? {
     ReleaseNote(
       version: targetVersion,
-      title: "MCP and CLI support is finally here",
+      title: String(localized: "Big privacy advancements for Dayflow"),
       highlights: [
-        "Connect Claude, Cursor, or any MCP client to Dayflow and ask about your day in plain English: what you worked on, where your time went, and more. Set it up in Settings → MCP / CLI with one click.",
-        "New `dayflow` terminal command lets you check your timeline from any terminal. It links to the CLI bundled inside the app and stays in sync automatically whenever Dayflow updates.",
-        "AI tools get read-only access unless you turn on edits in Settings. Everything runs locally against your own data, so nothing new leaves your Mac.",
+        String(
+          localized:
+            "We custom trained a machine learning model that runs ultra efficiently on your Mac and hides passwords, API keys and card and bank details in your screenshots before anything is sent to your AI. Available on Pro and Plus: turn it on from the Privacy shield switch under your timeline."
+        ),
+        String(
+          localized:
+            "Dayflow can now leave out private browsing windows and automatically screen out banking, health, government and tax, dating and other sensitive sites, plus any sites you add. Set it up in Settings › Privacy."
+        ),
+        String(
+          localized:
+            "We're testing a new morning brief: each day it picks the few things that will move your goals forward the most and can hand them to your AI agents to get started. Want early access? Message us from the Support tab."
+        ),
       ],
       socialPreview: nil,
       previewIntro: nil,
       previewImageNames: [],
       betaSignup: nil,
       cta: nil,
+      githubStar: nil,
       showsWeeklyFeedbackSurvey: false
     )
   }
@@ -182,6 +200,18 @@ struct WhatsNewView: View {
   @State private var agentsBetaErrorText: String?
   @State private var tweetEmbedState: TweetEmbedState = .loading
   @State private var tweetEmbedHeight: CGFloat = 0
+  @State private var githubStarState: GitHubStarState = .checking
+  /// What happened with the star prompt by the time the modal closes; sent on dismiss.
+  @State private var githubStarOutcome = "check_pending"
+
+  private enum GitHubStarState {
+    case checking
+    /// `gh` isn't usable; the button opens the repo in the browser.
+    case browser
+    case readyToStar
+    case starring
+    case starred
+  }
 
   private enum TweetEmbedState {
     case loading
@@ -222,6 +252,10 @@ struct WhatsNewView: View {
           .pointingHandCursor()
           .accessibilityLabel("Close")
           .keyboardShortcut(.cancelAction)
+        }
+
+        if let githubStar = releaseNote.githubStar {
+          githubStarSection(githubStar)
         }
 
         if !releaseNote.highlights.isEmpty {
@@ -322,6 +356,10 @@ struct WhatsNewView: View {
         agentsBetaResponseID = loadResponseID(for: agentsBetaSurveyKey)
       }
     }
+    .task {
+      guard releaseNote.githubStar != nil else { return }
+      await checkGitHubStarStatus()
+    }
     .environment(\.colorScheme, .light)
     .preferredColorScheme(.light)
   }
@@ -332,6 +370,7 @@ struct WhatsNewView: View {
       [
         "version": releaseNote.version,
         "provider_label": currentProviderLabel,
+        "github_star_outcome": releaseNote.githubStar == nil ? "no_prompt" : githubStarOutcome,
       ])
 
     onDismiss()
@@ -366,7 +405,8 @@ struct WhatsNewView: View {
 
         WhatsNewSurveyTextEditor(
           text: $weeklyImprovementText,
-          placeholder: "New visualizations, data, comparisons, breakdowns, anything missing..."
+          placeholder: String(
+            localized: "New visualizations, data, comparisons, breakdowns, anything missing...")
         )
         .frame(minHeight: 78)
         .background(
@@ -394,9 +434,12 @@ struct WhatsNewView: View {
             HStack(spacing: 8) {
               Image(systemName: "paperplane.fill")
                 .font(.system(size: 12, weight: .semibold))
-              Text(isSubmittingWeeklyFeedback ? "Saving..." : "Send feedback")
-                .font(.custom("Figtree", size: 14))
-                .fontWeight(.semibold)
+              Text(
+                isSubmittingWeeklyFeedback
+                  ? String(localized: "Saving...") : String(localized: "Send feedback")
+              )
+              .font(.custom("Figtree", size: 14))
+              .fontWeight(.semibold)
             }
           },
           background: Color(red: 0.25, green: 0.17, blue: 0),
@@ -497,15 +540,15 @@ struct WhatsNewView: View {
 
         HStack(alignment: .top, spacing: 10) {
           agentsBetaTextField(
-            title: "Email",
-            placeholder: "you@company.com",
+            title: String(localized: "Email"),
+            placeholder: String(localized: "you@company.com"),
             text: $agentsBetaEmail,
             isRequired: true
           )
 
           agentsBetaTextField(
-            title: "Company",
-            placeholder: "Optional",
+            title: String(localized: "Company"),
+            placeholder: String(localized: "Optional"),
             text: $agentsBetaCompany,
             isRequired: false
           )
@@ -527,9 +570,12 @@ struct WhatsNewView: View {
                   .tint(.white)
               }
 
-              Text(isSubmittingAgentsBeta ? "Joining..." : "Join the beta")
-                .font(.custom("Figtree", size: 14))
-                .fontWeight(.semibold)
+              Text(
+                isSubmittingAgentsBeta
+                  ? String(localized: "Joining...") : String(localized: "Join the beta")
+              )
+              .font(.custom("Figtree", size: 14))
+              .fontWeight(.semibold)
             }
           },
           background: Color(red: 0.25, green: 0.17, blue: 0),
@@ -662,6 +708,159 @@ struct WhatsNewView: View {
       .pointingHandCursor()
     }
     .padding(.top, 6)
+  }
+
+  // MARK: - GitHub star prompt
+
+  /// Hidden once we know the user already starred the repo; nothing to ask for.
+  @ViewBuilder
+  private func githubStarSection(_ prompt: ReleaseNoteGitHubStar) -> some View {
+    if githubStarState != .checking && githubStarState != .starred {
+      VStack(alignment: .leading, spacing: 16) {
+        HStack(alignment: .top, spacing: 14) {
+          Image(systemName: "star.fill")
+            .font(.system(size: 22, weight: .semibold))
+            .foregroundColor(Color(red: 0.25, green: 0.17, blue: 0))
+            .padding(.top, 2)
+
+          VStack(alignment: .leading, spacing: 6) {
+            Text(prompt.title)
+              .font(.custom("InstrumentSerif-Regular", size: 26))
+              .foregroundColor(.black.opacity(0.9))
+
+            Text(prompt.description)
+              .font(.custom("Figtree", size: 15))
+              .foregroundColor(.black.opacity(0.72))
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        }
+
+        if githubStarState == .starred {
+          Label("Starred. Thank you!", systemImage: "checkmark.circle.fill")
+            .font(.custom("Figtree", size: 16))
+            .fontWeight(.semibold)
+            .foregroundColor(Color(red: 0.25, green: 0.17, blue: 0))
+        } else {
+          DayflowSurfaceButton(
+            action: handleGitHubStarTap,
+            content: {
+              HStack(spacing: 10) {
+                Image(systemName: "star.fill")
+                  .font(.system(size: 14, weight: .semibold))
+                Text(
+                  githubStarState == .starring
+                    ? String(localized: "Starring...") : String(localized: "Star on GitHub")
+                )
+                .font(.custom("Figtree", size: 16))
+                .fontWeight(.semibold)
+              }
+            },
+            background: Color(red: 0.25, green: 0.17, blue: 0),
+            foreground: .white,
+            borderColor: .clear,
+            cornerRadius: 10,
+            horizontalPadding: 22,
+            verticalPadding: 13,
+            showOverlayStroke: true
+          )
+          .disabled(githubStarState == .starring)
+          .opacity(githubStarState == .starring ? 0.72 : 1)
+          .pointingHandCursor()
+        }
+      }
+      .padding(22)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+          .fill(Color(red: 0.985, green: 0.975, blue: 0.955))
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+          .stroke(Color(red: 0.25, green: 0.17, blue: 0).opacity(0.14), lineWidth: 1)
+      )
+      .padding(.top, 8)
+    }
+  }
+
+  private func checkGitHubStarStatus() async {
+    let check = await Task.detached(priority: .utility) {
+      GitHubStarPrompt.check()
+    }.value
+
+    let status: GitHubStarStatus =
+      check.starredByRepo[GitHubStarPrompt.primaryRepoName] == true ? .starred : check.status
+    switch status {
+    case .starred:
+      githubStarState = .starred
+      githubStarOutcome = "already_starred"
+      GitHubStarPromptState.markDone()
+    case .notStarred:
+      githubStarState = .readyToStar
+      githubStarOutcome = "shown_not_clicked"
+    case .unavailable:
+      githubStarState = .browser
+      githubStarOutcome = "shown_not_clicked"
+    }
+
+    var props = check.analyticsProperties
+    props["version"] = releaseNote.version
+    props["prompt_shown"] = status != .starred
+    props["provider_label"] = currentProviderLabel
+    AnalyticsService.shared.capture("whats_new_github_star_checked", props)
+  }
+
+  private func handleGitHubStarTap() {
+    switch githubStarState {
+    case .readyToStar:
+      captureGitHubStarClick(method: "gh")
+      starViaGitHubCLI()
+    case .browser:
+      captureGitHubStarClick(method: "browser")
+      openGitHubRepoInBrowser(outcome: "browser_opened")
+    case .checking, .starring, .starred:
+      break
+    }
+  }
+
+  private func captureGitHubStarClick(method: String) {
+    // Any click ends the recurring star reminder.
+    GitHubStarPromptState.markDone()
+    AnalyticsService.shared.capture(
+      "whats_new_github_star_clicked",
+      [
+        "version": releaseNote.version,
+        "method": method,
+        "provider_label": currentProviderLabel,
+      ])
+  }
+
+  private func starViaGitHubCLI() {
+    githubStarState = .starring
+
+    Task {
+      let result = await Task.detached(priority: .userInitiated) {
+        GitHubStarPrompt.starAll()
+      }.value
+
+      var props = result.analyticsProperties
+      props["version"] = releaseNote.version
+      props["provider_label"] = currentProviderLabel
+      AnalyticsService.shared.capture("whats_new_github_star_result", props)
+
+      if result.primaryStarred {
+        githubStarState = .starred
+        githubStarOutcome = "starred_via_gh"
+      } else {
+        // The click shouldn't be wasted: fall back to the browser.
+        githubStarState = .browser
+        openGitHubRepoInBrowser(outcome: "gh_failed_browser_opened")
+      }
+    }
+  }
+
+  private func openGitHubRepoInBrowser(outcome: String) {
+    githubStarOutcome = outcome
+    openURL(GitHubStarPrompt.primaryRepoURL)
   }
 
   /// Shows the live X embed, with the hand-drawn card as a fallback if the
@@ -926,7 +1125,7 @@ struct WhatsNewView: View {
       surveyErrorText = nil
       return true
     } catch {
-      surveyErrorText = "Could not submit. Please try again."
+      surveyErrorText = String(localized: "Could not submit. Please try again.")
       return false
     }
   }
@@ -935,20 +1134,21 @@ struct WhatsNewView: View {
     agentsBetaErrorText = nil
 
     guard let selectedAgentsPerDay else {
-      agentsBetaErrorText = "Choose how many agents you launch per day."
+      agentsBetaErrorText = String(localized: "Choose how many agents you launch per day.")
       return
     }
 
     let email = agentsBetaEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard isLikelyValidEmail(email) else {
-      agentsBetaErrorText = "Enter a valid email address."
+      agentsBetaErrorText = String(localized: "Enter a valid email address.")
       return
     }
 
     let company = agentsBetaCompany.trimmingCharacters(in: .whitespacesAndNewlines)
     let contact = company.isEmpty ? email : "\(email) | \(company)"
     guard contact.count <= 200 else {
-      agentsBetaErrorText = "Email and company must be under 200 characters combined."
+      agentsBetaErrorText = String(
+        localized: "Email and company must be under 200 characters combined.")
       return
     }
 
@@ -981,7 +1181,7 @@ struct WhatsNewView: View {
         agentsBetaCompany = ""
         agentsBetaErrorText = nil
       } catch {
-        agentsBetaErrorText = "Could not join the beta. Please try again."
+        agentsBetaErrorText = String(localized: "Could not join the beta. Please try again.")
       }
     }
   }
@@ -1001,7 +1201,7 @@ struct WhatsNewView: View {
   }
 
   private var currentProviderLabel: String {
-    (try? LLMProviderRoutingStore.load())?.primary.providerLabel ?? "unknown"
+    (try? LLMProviderRoutingStore.load())?.primary.providerLabel ?? String(localized: "unknown")
   }
 }
 

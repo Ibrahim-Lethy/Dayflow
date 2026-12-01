@@ -34,10 +34,15 @@ protocol StorageManaging: Sendable {
     throws
   func fetchTimelineCards(forBatch batchId: Int64) -> [TimelineCard]
   func fetchTimelineCard(byId id: Int64) -> TimelineCardWithTimestamps?
-  func fetchLastTimelineCard(endingBefore: Date) -> TimelineCardWithTimestamps?
+  func fetchTimelineCardEndingLast(startingBefore: Date, excludingBatchId: Int64)
+    -> TimelineCardWithTimestamps?
+  func saveIdleBatchCard(
+    _ card: TimelineCardShell, startTs: Int, endTs: Int, batchId: Int64, extendingCardId: Int64?
+  ) -> (cardId: Int64?, deletedVideoPaths: [String])
 
   // Timeline Queries
   func fetchTimelineCards(forDay day: String) -> [TimelineCard]
+  func fetchTimelineCards(fromDay firstDay: String, throughDay lastDay: String) -> [TimelineCard]
   func fetchTimelineCardsByTimeRange(from: Date, to: Date) -> [TimelineCard]
   func fetchTotalMinutesTracked(from: Date, to: Date) -> Double
   func fetchTotalMinutesTrackedForWeek(containing date: Date) -> Double
@@ -92,11 +97,18 @@ protocol StorageManaging: Sendable {
 
   // MARK: - Screenshot Management (new - replaces video chunks)
 
-  /// Returns the next screenshot file URL (.jpg)
-  func nextScreenshotURL() -> URL
+  /// Returns the URL for a new HEVC segment file
+  func nextSegmentURL() -> URL
 
-  /// Save a screenshot to the database, returns the screenshot ID
-  func saveScreenshot(url: URL, capturedAt: Date, idleSecondsAtCapture: Int?) -> Int64?
+  /// Records one frame of a segment, returns the screenshot ID
+  func saveScreenshot(
+    segmentPath: String, frameIndex: Int, capturedAt: Date, idleSecondsAtCapture: Int?
+  ) -> Int64?
+
+  /// Segment lifecycle bookkeeping used by FrameStore
+  func updateScreenshotFileSizes(segmentPath: String, totalBytes: Int64)
+  func markScreenshotsDeleted(segmentPath: String)
+  func mostRecentSegmentPath() -> String?
 
   /// Fetch screenshots that haven't been assigned to a batch yet
   func fetchUnprocessedScreenshots(since oldestTimestamp: Int) -> [Screenshot]

@@ -11,6 +11,7 @@ final class DailyRecapScheduler: @unchecked Sendable {
   private let queue = DispatchQueue(label: "com.dayflow.dailyRecapScheduler", qos: .utility)
   private var timer: DispatchSourceTimer?
   private var isRunningCheck = false
+  private let attemptBudget = DailyRecapAttemptBudget()
 
   private let checkInterval: TimeInterval = 5 * 60
   private let sourceLookbackWindowDays = 3
@@ -37,6 +38,11 @@ final class DailyRecapScheduler: @unchecked Sendable {
     timer.schedule(deadline: .now() + checkInterval, repeating: checkInterval)
     timer.setEventHandler { [weak self] in
       self?.triggerCheckOnQueue(reason: "interval")
+      // The Daily brief rides the same 5-minute tick, so a Mac left open
+      // overnight still builds the brief once the new day starts at 4am.
+      Task { @MainActor in
+        DailyBriefStore.shared.runIfNeeded(trigger: "timer")
+      }
     }
     timer.resume()
     self.timer = timer
@@ -48,7 +54,7 @@ final class DailyRecapScheduler: @unchecked Sendable {
     timer?.setEventHandler {}
     timer?.cancel()
     timer = nil
-    isRunningCheck = false
+    // An in-flight check still owns this flag until its defer runs.
   }
 
   private func triggerCheckOnQueue(reason: String) {
@@ -108,7 +114,7 @@ final class DailyRecapScheduler: @unchecked Sendable {
         isAvailable: true,
         detail: selectedProvider.pickerSubtitle
       )
-    let providerProps: [String: Any] = [
+    var providerProps: [String: Any] = [
       "daily_provider": selectedProvider.analyticsName,
       "daily_provider_label": selectedProvider.displayName,
       "daily_runtime": selectedProvider.runtimeLabel,
@@ -145,6 +151,13 @@ final class DailyRecapScheduler: @unchecked Sendable {
         ))
       return
     }
+
+    // Reserve before generation so failures and app restarts cannot restart the retry loop.
+    guard let attempt = attemptBudget.reserveAttempt(forDay: targetDay) else {
+      return
+    }
+    providerProps["attempt_number"] = attempt
+    providerProps["max_attempts"] = DailyRecapAttemptBudget.maxAttempts
 
     let usesDayflowInputs = selectedProvider.usesDayflowInputs
 
@@ -327,12 +340,12 @@ final class DailyRecapScheduler: @unchecked Sendable {
     }
 
     guard !ordered.isEmpty else {
-      return "No timeline activities were recorded for \(day)."
+      return String(localized: "No timeline activities were recorded for \(day).")
     }
 
     var lines: [String] = ["Timeline activities for \(day):", ""]
     for (index, card) in ordered.enumerated() {
-      let title = standupLine(from: card) ?? "Untitled activity"
+      let title = standupLine(from: card) ?? String(localized: "Untitled activity")
       let start = humanReadableClockTime(card.startTimestamp)
       let end = humanReadableClockTime(card.endTimestamp)
       lines.append("\(index + 1). \(start) - \(end): \(title)")
@@ -348,7 +361,7 @@ final class DailyRecapScheduler: @unchecked Sendable {
 
   private static func makeObservationsText(day: String, observations: [Observation]) -> String {
     guard !observations.isEmpty else {
-      return "No observations were recorded for \(day)."
+      return String(localized: "No observations were recorded for \(day).")
     }
 
     let ordered = observations.sorted { $0.startTs < $1.startTs }
@@ -363,7 +376,7 @@ final class DailyRecapScheduler: @unchecked Sendable {
     }
 
     if lines.count <= 2 {
-      return "No observations were recorded for \(day)."
+      return String(localized: "No observations were recorded for \(day).")
     }
     return lines.joined(separator: "\n")
   }
@@ -373,10 +386,11 @@ final class DailyRecapScheduler: @unchecked Sendable {
 
     return entries.map { entry in
       let payload = entry.payloadJSON.trimmingCharacters(in: .whitespacesAndNewlines)
-      return """
-        Day \(entry.standupDay):
-        \(payload)
-        """
+      return String(
+        localized: """
+          Day \(entry.standupDay):
+          \(payload)
+          """)
     }
     .joined(separator: "\n\n")
   }

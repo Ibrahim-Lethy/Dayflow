@@ -50,7 +50,7 @@ private struct ComparisonProvider: Identifiable {
 // MARK: - Choose Provider Step
 
 struct OnboardingPrototypeChooseProviderStep: View {
-  let hasPaidAI: Bool
+  @Environment(\.stylePreviewAfter) private var stylePreviewAfter
   let flowID: String
   let flowVariant: String
   let onSelect: (LLMProviderID) -> Void
@@ -60,55 +60,73 @@ struct OnboardingPrototypeChooseProviderStep: View {
   @State private var dayflowProInitialReferralCode = ""
   @State private var isCodexCLIInstalled = false
   @State private var isClaudeCLIInstalled = false
+  @State private var hasCheckedCLIs = false
+  @State private var isShowingAllProviders = false
+  /// Skips the check and uses these instead, for screenshots of the flow.
+  var forcedCLIsInstalled: (codex: Bool, claude: Bool)? = nil
+  /// Opens with every option showing, for screenshots of the flow.
+  var forcedShowsAllProviders = false
+
+  /// The options most people should pick. Gemini, OpenRouter and Local AI are behind "Show more
+  /// options", since their setup is where most people drop out of onboarding.
+  private static let primaryProviderIDs: Set<LLMProviderID> = [.dayflow, .chatGPT, .claude]
+
+  private var visibleProviders: [ComparisonProvider] {
+    if isShowingAllProviders { return Self.providers }
+    return Self.providers.filter { Self.primaryProviderIDs.contains($0.providerID) }
+  }
 
   private static let providers: [ComparisonProvider] = [
     ComparisonProvider(
       providerID: .dayflow,
-      title: "Dayflow Pro",
-      accuracy: RatedValue(text: "Best", rating: .best),
-      subscription: "7 day free trial",
-      ease: RatedValue(text: "Sign in and go", rating: .best),
-      notes: "Sync across devices"
+      title: String(localized: "Dayflow Pro"),
+      accuracy: RatedValue(text: String(localized: "Best"), rating: .best),
+      subscription: String(localized: "7 day free trial"),
+      ease: RatedValue(text: String(localized: "Sign in and go"), rating: .best),
+      notes: String(localized: "Sync across devices")
     ),
     ComparisonProvider(
       providerID: .chatGPT,
-      title: "ChatGPT",
-      accuracy: RatedValue(text: "Best", rating: .best),
-      subscription: "ChatGPT paid subscription",
-      ease: RatedValue(text: "Install Codex CLI", rating: .medium),
-      notes: "Uses your ChatGPT subscription and less than 1% of your daily limit."
+      title: String(localized: "ChatGPT"),
+      accuracy: RatedValue(text: String(localized: "Best"), rating: .best),
+      subscription: String(localized: "ChatGPT paid subscription"),
+      ease: RatedValue(text: String(localized: "Install Codex CLI"), rating: .medium),
+      notes: String(
+        localized: "Uses your ChatGPT subscription and less than 1% of your daily limit.")
     ),
     ComparisonProvider(
       providerID: .claude,
-      title: "Claude",
-      accuracy: RatedValue(text: "Best", rating: .best),
-      subscription: "Claude paid subscription",
-      ease: RatedValue(text: "Install Claude CLI", rating: .medium),
-      notes: "Uses your Claude subscription and less than 1% of your daily limit."
+      title: String(localized: "Claude"),
+      accuracy: RatedValue(text: String(localized: "Best"), rating: .best),
+      subscription: String(localized: "Claude paid subscription"),
+      ease: RatedValue(text: String(localized: "Install Claude CLI"), rating: .medium),
+      notes: String(
+        localized: "Uses your Claude subscription and less than 1% of your daily limit.")
     ),
     ComparisonProvider(
       providerID: .gemini,
-      title: "Gemini",
-      accuracy: RatedValue(text: "Medium", rating: .medium),
-      subscription: "Free",
-      ease: RatedValue(text: "API key", rating: .medium),
-      notes: "Uses Gemini free tier."
+      title: String(localized: "Gemini"),
+      accuracy: RatedValue(text: String(localized: "Medium"), rating: .medium),
+      subscription: String(localized: "Free"),
+      ease: RatedValue(text: String(localized: "API key"), rating: .medium),
+      notes: String(localized: "Uses Gemini free tier.")
     ),
     ComparisonProvider(
       providerID: .openAICompatible,
-      title: "OpenRouter / Custom",
-      accuracy: RatedValue(text: "Varies", rating: .medium),
-      subscription: "API credits",
-      ease: RatedValue(text: "API key and model", rating: .medium),
-      notes: "Uses OpenRouter or any OpenAI-compatible endpoint."
+      title: String(localized: "OpenRouter / Custom"),
+      accuracy: RatedValue(text: String(localized: "Varies"), rating: .medium),
+      subscription: String(localized: "API credits"),
+      ease: RatedValue(text: String(localized: "API key and model"), rating: .medium),
+      notes: String(localized: "Uses OpenRouter or any OpenAI-compatible endpoint.")
     ),
     ComparisonProvider(
       providerID: .local,
-      title: "Local AI",
-      accuracy: RatedValue(text: "Decent", rating: .basic),
-      subscription: "Free",
-      ease: RatedValue(text: "Extensive setup", rating: .basic),
-      notes: "Requires 16GB+ RAM, 4GB free disk space, M1 or later chip preferred"
+      title: String(localized: "Local AI"),
+      accuracy: RatedValue(text: String(localized: "Passable"), rating: .basic),
+      subscription: String(localized: "Free"),
+      ease: RatedValue(text: String(localized: "Extensive setup"), rating: .basic),
+      notes: String(
+        localized: "Requires 16GB+ RAM, 4GB free disk space, M1 or later chip preferred")
     ),
   ]
 
@@ -123,9 +141,11 @@ struct OnboardingPrototypeChooseProviderStep: View {
         .padding(.top, 12)
         .padding(.bottom, 24)
 
+      // 3 equal spacers above + 4 below keep the gap ratio at 3:4 as the window resizes.
+      ForEach(0..<3) { _ in Spacer(minLength: 0) }
+
       if isShowingDayflowProSignIn {
         DayflowProOnboardingSignInPanel(
-          hasPaidAI: hasPaidAI,
           flowID: flowID,
           flowVariant: flowVariant,
           layoutScale: 0.8,
@@ -143,15 +163,25 @@ struct OnboardingPrototypeChooseProviderStep: View {
         .padding(.horizontal, 112)
         .transition(.opacity)
       } else {
-        comparisonTable
-          .padding(.horizontal, 40)
-          .transition(.opacity)
+        VStack(spacing: 20) {
+          comparisonTable
+          showMoreButton
+        }
+        .padding(.horizontal, 40)
+        .transition(.opacity)
       }
 
-      Spacer(minLength: 20)
+      ForEach(0..<4) { _ in Spacer(minLength: 0) }
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
     .task {
+      if forcedShowsAllProviders { isShowingAllProviders = true }
+      if let forcedCLIsInstalled {
+        isCodexCLIInstalled = forcedCLIsInstalled.codex
+        isClaudeCLIInstalled = forcedCLIsInstalled.claude
+        hasCheckedCLIs = true
+        return
+      }
       let installed = await Task.detached(priority: .utility) {
         (
           codex: CLIDetector.isInstalled(.codex),
@@ -161,6 +191,7 @@ struct OnboardingPrototypeChooseProviderStep: View {
       guard !Task.isCancelled else { return }
       isCodexCLIInstalled = installed.codex
       isClaudeCLIInstalled = installed.claude
+      withAnimation(.easeOut(duration: 0.25)) { hasCheckedCLIs = true }
     }
   }
 
@@ -168,7 +199,6 @@ struct OnboardingPrototypeChooseProviderStep: View {
     OnboardingPrototypeAnalytics.trackDayflowProSelected(
       flowID: flowID,
       flowVariant: flowVariant,
-      hasPaidAI: hasPaidAI,
       selectionStage: "started_sign_in"
     )
     dayflowProInitialReferralCode = authManager.pendingReferralCode ?? ""
@@ -188,14 +218,14 @@ struct OnboardingPrototypeChooseProviderStep: View {
     Grid(horizontalSpacing: 8, verticalSpacing: 16) {
       GridRow(alignment: .top) {
         emptyLabelCell
-        ForEach(Self.providers) { provider in
+        ForEach(visibleProviders) { provider in
           providerHeader(provider)
         }
       }
 
       GridRow {
-        rowLabel("Model accuracy")
-        ForEach(Self.providers) { provider in
+        rowLabel(String(localized: "Model accuracy"))
+        ForEach(visibleProviders) { provider in
           ratedCell(provider.accuracy)
         }
       }
@@ -203,8 +233,8 @@ struct OnboardingPrototypeChooseProviderStep: View {
       rowSeparator
 
       GridRow {
-        rowLabel("Subscription requirements")
-        ForEach(Self.providers) { provider in
+        rowLabel(String(localized: "Subscription requirements"))
+        ForEach(visibleProviders) { provider in
           subscriptionCell(provider.subscription)
         }
       }
@@ -212,8 +242,8 @@ struct OnboardingPrototypeChooseProviderStep: View {
       rowSeparator
 
       GridRow {
-        rowLabel("Ease of set up")
-        ForEach(Self.providers) { provider in
+        rowLabel(String(localized: "Ease of set up"))
+        ForEach(visibleProviders) { provider in
           ratedCell(easeValue(for: provider))
         }
       }
@@ -221,21 +251,41 @@ struct OnboardingPrototypeChooseProviderStep: View {
       rowSeparator
 
       GridRow(alignment: .top) {
-        rowLabel("Additional notes")
-        ForEach(Self.providers) { provider in
+        rowLabel(String(localized: "Additional notes"))
+        ForEach(visibleProviders) { provider in
           notesCell(provider.notes)
         }
       }
 
       GridRow {
         emptyLabelCell
-        ForEach(Self.providers) { provider in
+        ForEach(visibleProviders) { provider in
           selectButton(for: provider)
             .padding(.top, 8)
         }
       }
     }
-    .frame(maxWidth: 1120)
+    .frame(maxWidth: isShowingAllProviders ? 1120 : 820)
+  }
+
+  private var showMoreButton: some View {
+    Button {
+      withAnimation(.easeInOut(duration: 0.25)) { isShowingAllProviders.toggle() }
+    } label: {
+      HStack(spacing: 6) {
+        Text(
+          isShowingAllProviders
+            ? String(localized: "Show fewer options")
+            : String(localized: "Show more options: Gemini, OpenRouter, Local AI"))
+        Image(systemName: isShowingAllProviders ? "chevron.up" : "chevron.down")
+          .font(.system(size: 11, weight: .semibold))
+      }
+      .font(.custom("Figtree", size: 14))
+      .fontWeight(.medium)
+      .foregroundColor(Color(hex: "926244"))
+    }
+    .buttonStyle(.plain)
+    .pointingHandCursor()
   }
 
   private var emptyLabelCell: some View {
@@ -258,8 +308,28 @@ struct OnboardingPrototypeChooseProviderStep: View {
       .gridColumnAlignment(.leading)
   }
 
+  /// People who already have Claude or Codex finish onboarding fastest, so point them at it.
+  /// Everyone else gets Dayflow Pro, since installing a CLI or a local model is where people
+  /// give up.
+  private var recommendedProvider: LLMProviderID? {
+    guard hasCheckedCLIs else { return nil }
+    if isClaudeCLIInstalled { return .claude }
+    if isCodexCLIInstalled { return .chatGPT }
+    return .dayflow
+  }
+
   private func providerHeader(_ provider: ComparisonProvider) -> some View {
     VStack(spacing: 7) {
+      // Every column keeps room for the badge, so the table doesn't shift when it appears.
+      Text("Recommended")
+        .font(.custom("Figtree", size: 11))
+        .fontWeight(.semibold)
+        .foregroundColor(Color(hex: "B85A1E"))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(Color(hex: "FFE3D1")))
+        .fixedSize()
+        .opacity(recommendedProvider == provider.providerID ? 1 : 0)
       headerIcon(for: provider.providerID)
       Text(provider.title)
         .font(.custom("Figtree", size: 16))
@@ -322,10 +392,10 @@ struct OnboardingPrototypeChooseProviderStep: View {
 
   private func easeValue(for provider: ComparisonProvider) -> RatedValue {
     if provider.providerID == .chatGPT, isCodexCLIInstalled {
-      return RatedValue(text: "CLI installed", rating: .best)
+      return RatedValue(text: String(localized: "CLI installed"), rating: .best)
     }
     if provider.providerID == .claude, isClaudeCLIInstalled {
-      return RatedValue(text: "CLI installed", rating: .best)
+      return RatedValue(text: String(localized: "CLI installed"), rating: .best)
     }
     return provider.ease
   }
@@ -371,17 +441,21 @@ struct OnboardingPrototypeChooseProviderStep: View {
       },
       content: {
         Text("Select")
-          .font(.custom("Nunito", size: 14))
+          .font(.custom(stylePreviewAfter ? "Figtree" : "Nunito", size: 14))
           .fontWeight(.semibold)
           .tracking(-0.14)
+          // Six columns get narrow on smaller windows; shrink the padding
+          // around the word instead of cutting it to "Sel...".
+          .fixedSize()
       },
-      background: Color(hex: "402C00"),
+      background: Color(hex: "FF9F6F"),
       foreground: .white,
-      borderColor: .clear,
-      cornerRadius: 8,
-      horizontalPadding: 40,
+      borderColor: Color(hex: "F4C8B1"),
+      cornerRadius: 200,
+      horizontalPadding: 20,
       verticalPadding: 8,
-      showOverlayStroke: true
+      showOverlayStroke: false,
+      innerGlowColor: Color(hex: "FFDCCB").opacity(0.9)
     )
   }
 }

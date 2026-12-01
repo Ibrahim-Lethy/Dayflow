@@ -77,7 +77,7 @@ extension GeminiDirectProvider {
     var finalResponse = ""
     var finalObservations: [Observation] = []
 
-    var modelState = ModelRunState(models: modelPreference.orderedModels)
+    var modelState = ModelRunState(models: modelsToTry)
     let callGroupId = UUID().uuidString
 
     while attempt < maxRetries {
@@ -189,14 +189,12 @@ extension GeminiDirectProvider {
         lastError = error
         print("❌ Attempt \(attempt + 1) failed: \(error.localizedDescription)")
 
-        var appliedFallback = false
         if let nsError = error as NSError?,
           nsError.domain == "GeminiError",
           Self.capacityErrorCodes.contains(nsError.code),
           let transition = modelState.advance()
         {
 
-          appliedFallback = true
           let reason = fallbackReason(for: nsError.code)
           print("↔️ Switching to \(transition.to.rawValue) after \(nsError.code)")
 
@@ -212,25 +210,26 @@ extension GeminiDirectProvider {
                 "batch_id": batchId as Any,
               ])
           }
+
+          // Moving to the next model doesn't use up a retry, so every model in the chain gets tried.
+          continue
         }
 
-        if !appliedFallback {
-          // Normal error handling with backoff
-          let strategy = classifyError(error)
+        // Normal error handling with backoff
+        let strategy = classifyError(error)
 
-          // Check if we should retry
-          if strategy == .noRetry || attempt >= maxRetries - 1 {
-            print("🚫 Not retrying: strategy=\(strategy), attempt=\(attempt + 1)/\(maxRetries)")
-            throw error
-          }
+        // Check if we should retry
+        if strategy == .noRetry || attempt >= maxRetries - 1 {
+          print("🚫 Not retrying: strategy=\(strategy), attempt=\(attempt + 1)/\(maxRetries)")
+          throw error
+        }
 
-          // Apply appropriate delay based on error type
-          let delay = delayForStrategy(strategy, attempt: attempt)
-          if delay > 0 {
-            print(
-              "⏳ Waiting \(String(format: "%.1f", delay))s before retry (strategy: \(strategy))")
-            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-          }
+        // Apply appropriate delay based on error type
+        let delay = delayForStrategy(strategy, attempt: attempt)
+        if delay > 0 {
+          print(
+            "⏳ Waiting \(String(format: "%.1f", delay))s before retry (strategy: \(strategy))")
+          try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         }
       }
 
@@ -402,6 +401,7 @@ extension GeminiDirectProvider {
         logGeminiFailure(
           context: "transcribe.httpError", attempt: attempt, response: response, data: data,
           error: nil)
+        noteModelRefused(model, status: httpResponse.statusCode, body: data)
         throw NSError(
           domain: "GeminiError", code: httpResponse.statusCode,
           userInfo: [NSLocalizedDescriptionKey: errorMessage])
@@ -629,14 +629,22 @@ extension GeminiDirectProvider {
 
   // MARK: - Screenshot Transcription
 
-  /// Transcribe observations from screenshots by first compositing them into a video.
-  /// Gemini's API expects video files, so we composite screenshots → video → upload → transcribe.
-  ///
-  /// We use a compressed timeline: each screenshot = 1 second of video.
-  /// This reduces a 15-minute batch (90 screenshots) to a 90-second video.
-  /// Timestamps returned by Gemini are then expanded by the screenshot interval.
-  func transcribeScreenshots(_ screenshots: [Screenshot], batchStartTime: Date, batchId: Int64?)
-    async throws -> (observations: [Observation], log: LLMCall)
+  /// One batch's screenshots as a compressed video: each screenshot is one second.
+  struct CompressedBatchVideo {
+    let data: Data
+    let frameCount: Int
+    /// Seconds between the first and last screenshot.
+    let realDuration: TimeInterval
+    /// Average real seconds per frame, used to turn video time back into clock time.
+    let compressionFactor: TimeInterval
+    let firstCapturedAt: Int
+    let lastCapturedAt: Int
+  }
+
+  /// Composites screenshots into the 1 fps video Gemini reads. Each screenshot becomes one
+  /// second of video, so a 15-minute batch (90 screenshots) becomes a 90-second video.
+  func makeCompressedBatchVideo(_ screenshots: [Screenshot], batchId: Int64?) async throws
+    -> CompressedBatchVideo
   {
     guard !screenshots.isEmpty else {
       throw NSError(
@@ -651,14 +659,14 @@ extension GeminiDirectProvider {
     let lastTs = sortedScreenshots.last!.capturedAt
     let realDuration = TimeInterval(lastTs - firstTs)
 
-    // Compressed video duration: 1 second per screenshot
-    let compressedVideoDuration = TimeInterval(sortedScreenshots.count)
-
-    // Compression factor = screenshot interval (e.g., 10s screenshots → 10x compression)
-    let compressionFactor = ScreenshotConfig.interval
+    // Compression factor = average real seconds per frame (each frame is 1s of video)
+    let compressionFactor =
+      sortedScreenshots.count > 1 && realDuration > 0
+      ? realDuration / TimeInterval(sortedScreenshots.count - 1)
+      : ScreenshotConfig.interval
 
     print(
-      "[Gemini] 📊 Timeline compression: \(Int(realDuration))s real → \(Int(compressedVideoDuration))s video (\(Int(compressionFactor))x)"
+      "[Gemini] 📊 Timeline compression: \(Int(realDuration))s real → \(sortedScreenshots.count)s video (\(Int(compressionFactor))x)"
     )
 
     // Create temp video file
@@ -700,17 +708,35 @@ extension GeminiDirectProvider {
     // Load video data
     let videoData = try Data(contentsOf: tempVideoURL)
     print(
-      "[Gemini] 📹 Composited \(screenshots.count) screenshots into compressed video (\(videoData.count / 1024)KB)"
+      "[Gemini] 📹 Composited \(sortedScreenshots.count) screenshots into compressed video (\(videoData.count / 1024)KB)"
     )
+
+    return CompressedBatchVideo(
+      data: videoData,
+      frameCount: sortedScreenshots.count,
+      realDuration: realDuration,
+      compressionFactor: compressionFactor,
+      firstCapturedAt: firstTs,
+      lastCapturedAt: lastTs
+    )
+  }
+
+  /// Transcribe observations from screenshots by first compositing them into a video.
+  /// Gemini's API expects video files, so we composite screenshots → video → upload → transcribe.
+  /// Timestamps returned by Gemini are then expanded by the screenshot interval.
+  func transcribeScreenshots(_ screenshots: [Screenshot], batchStartTime: Date, batchId: Int64?)
+    async throws -> (observations: [Observation], log: LLMCall)
+  {
+    let video = try await makeCompressedBatchVideo(screenshots, batchId: batchId)
 
     // Transcribe the composited video with compression info
     return try await transcribeVideoData(
-      videoData,
+      video.data,
       mimeType: "video/mp4",
       batchStartTime: batchStartTime,
-      videoDuration: compressedVideoDuration,
-      realDuration: realDuration,
-      compressionFactor: compressionFactor,
+      videoDuration: TimeInterval(video.frameCount),
+      realDuration: video.realDuration,
+      compressionFactor: video.compressionFactor,
       batchId: batchId
     )
   }

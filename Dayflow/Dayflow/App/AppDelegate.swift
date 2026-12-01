@@ -11,15 +11,32 @@ import ServiceManagement
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
   enum PendingNotificationNavigationDestination: Equatable {
-    case journal
     case daily(day: String?)
     case weekly
+    case support
+    case flow
+    case timeline
   }
 
   // Controls whether the app is allowed to terminate.
   // Default is false so Cmd+Q/Dock/App menu quit will be cancelled
   // and the app will continue running in the background.
   static var allowTermination: Bool = false
+
+  /// Why the app is about to quit, sent with `app_terminated`.
+  /// Set together with `allowTermination` through `permitTermination(reason:)`.
+  static var terminationReason: String = "unknown"
+
+  static func permitTermination(reason: String) {
+    allowTermination = true
+    terminationReason = reason
+  }
+
+  // Remember how the previous run ended, so the next launch can tell a clean quit
+  // from a crash, force quit, or power loss, and how long the app was gone.
+  private static let lastRunCleanExitKey = "lastRunCleanExit"
+  private static let lastRunExitReasonKey = "lastRunExitReason"
+  private static let lastRunSeenAtKey = "lastRunSeenAt"
 
   // Flag set when app is opened via notification tap - skips video intro
   static var pendingNotificationNavigationDestination: PendingNotificationNavigationDestination? =
@@ -36,9 +53,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   private var appLaunchDate: Date?
   private var foregroundStartTime: Date?
   private var referralUsageStartedAt: Date?
+  private var analyticsConfigured = false
 
   override init() {
     UserDefaultsMigrator.migrateIfNeeded()
+    // Before any window exists, so no SwiftUI text layer predates it.
+    FlippedTextLayerWorkaround.install()
     super.init()
   }
 
@@ -46,6 +66,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // Block termination by default; only specific flows enable it.
     AppDelegate.allowTermination = false
     applySavedDockIconPreference()
+    #if DEBUG
+      if #available(macOS 15.0, *) { FlowDebugRecorder.shared.install() }
+    #endif
 
     // Configure crash reporting (Sentry) from shared telemetry preference.
     SentryHelper.setEnabled(AnalyticsService.shared.isOptedIn)
@@ -56,10 +79,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let POSTHOG_HOST = info?["PHPostHogHost"] as? String ?? "https://us.i.posthog.com"
     if !POSTHOG_API_KEY.isEmpty {
       AnalyticsService.shared.start(apiKey: POSTHOG_API_KEY, host: POSTHOG_HOST)
+      analyticsConfigured = true
+      AgentUsageTelemetryQueue.drain()
+    }
+
+    // Read the user's shell environment in the background now, so the first Claude or Codex
+    // run doesn't wait on a slow shell. Runs after analytics start so a failure gets reported.
+    Task.detached(priority: .utility) {
+      _ = ShellEnvironment.shared.current(trigger: "launch")
     }
 
     // App opened (cold start)
-    AnalyticsService.shared.capture("app_opened", ["cold_start": true])
+    var openedProps: [String: Any] = ["cold_start": true]
+    openedProps.merge(previousRunProperties()) { _, new in new }
+    AnalyticsService.shared.capture("app_opened", openedProps)
+    markRunStarted()
 
     // Agent access: accept CLI/MCP writes if the user enabled edits, and fix
     // any MCP client config whose recorded path went stale (app was moved).
@@ -79,6 +113,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
       AnalyticsService.shared.capture(
         "app_updated", ["from_version": last, "to_version": "\(version) (\(build))"])
+      CLIAutoUpdater.updateProviderCLIs()
     }
     UserDefaults.standard.set(build, forKey: "lastRunBuild")
     statusBar = StatusBarController()
@@ -88,6 +123,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // Check if we've passed the screen recording permission step
     let onboardingStep = OnboardingStepMigration.migrateIfNeeded()
     let didOnboard = UserDefaults.standard.bool(forKey: "didOnboard")
+
+    // People who onboarded before launch at login became the default get it turned on once.
+    // New users get it when they finish onboarding instead.
+    if didOnboard {
+      LaunchAtLoginManager.shared.enableByDefaultIfNeeded(source: "existing_user")
+    }
 
     // Seed recording flag low, then create recorder so the first
     // transition to true will reliably start capture.
@@ -117,32 +158,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
           return
         }
 
-        do {
-          // Check if we have permission by trying to access content
-          _ = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-          // Permission granted - restore saved preference or default to ON
-          await MainActor.run {
-            let savedPref = AppState.shared.getSavedPreference()
-            AppState.shared.setRecording(savedPref ?? true, analyticsReason: "auto")
-          }
-          let finalState = await MainActor.run { AppState.shared.isRecording }
-          AnalyticsService.shared.capture(
-            "recording_toggled", ["enabled": finalState, "reason": "auto"])
-        } catch {
-          // No permission or error - don't start recording
-          // User will need to grant permission in onboarding
-          await MainActor.run {
-            AppState.shared.setRecording(
-              false,
-              analyticsReason: "auto",
-              persistPreference: false
-            )
-          }
-          if didOnboard {
-            ScreenRecordingPermissionNotice.post(reason: "launch_shareable_content_failed")
-          }
-          print("Screen recording permission not granted, skipping auto-start")
+        // Permission granted - restore saved preference or default to ON.
+        // No extra SCShareableContent probe here: every ScreenCaptureKit call makes
+        // macOS re-check the grant (issue #381), and the recorder's own start
+        // retries with backoff if capture really can't begin.
+        await MainActor.run {
+          let savedPref = AppState.shared.getSavedPreference()
+          AppState.shared.setRecording(savedPref ?? true, analyticsReason: "auto")
         }
+        let finalState = await MainActor.run { AppState.shared.isRecording }
+        AnalyticsService.shared.capture(
+          "recording_toggled", ["enabled": finalState, "reason": "auto"])
         self.flushPendingDeepLinks()
       }
     } else {
@@ -158,14 +184,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // Start inactivity monitoring for idle reset
     InactivityMonitor.shared.start()
 
-    // Start notification service for journal reminders
+    // Start Daily and Weekly notifications and retire legacy Journal reminders
     NotificationService.shared.start()
+    DayflowAuthManager.shared.loadStoredSessionIfNeeded()
+    // Turns on once the account's Pro or Plus plan loads, if the user switched it on.
+    PrivacyShield.shared.start()
+    SupportChatSession.shared.start()
+    SupportChatSession.startFlowWaitlistMonitoring()
 
     // Start daily recap generation scheduler (checks every 5 minutes)
     DailyRecapScheduler.shared.start()
 
     // Flow desktop overlay (creature toasts/nudges) tracks the session mirror
     FlowOverlayController.shared.start()
+    FlowEarlyBirdController.shared.start()
+    DailyBriefMenuBarNotice.shared.start()
 
     // Observe recording state
     analyticsSub = AppState.shared.$isRecording
@@ -188,7 +221,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       queue: .main
     ) { _ in
       MainActor.assumeIsolated {
-        AppDelegate.allowTermination = true
+        AppDelegate.permitTermination(reason: "power_off_or_logout")
       }
     }
 
@@ -202,6 +235,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let enabled =
           notification.userInfo?["enabled"] as? Bool ?? AnalyticsService.shared.isOptedIn
         self.updateCPUMonitoring(analyticsEnabled: enabled)
+        if enabled, self.analyticsConfigured {
+          AgentUsageTelemetryQueue.drain()
+        } else if !enabled {
+          AgentUsageTelemetryQueue.discard()
+        }
       }
     }
 
@@ -231,7 +269,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       queue: .main
     ) { [weak self] _ in
       MainActor.assumeIsolated {
-        self?.foregroundStartTime = Date()
+        guard let self else { return }
+        self.foregroundStartTime = Date()
+        if self.analyticsConfigured {
+          AgentUsageTelemetryQueue.drain()
+        }
       }
     }
 
@@ -313,8 +355,58 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       let stepName = OnboardingStep(rawValue: stepIdx)?.analyticsName ?? "unknown"
       AnalyticsService.shared.capture("onboarding_abandoned", ["last_step": stepName])
     }
-    AnalyticsService.shared.capture("app_terminated")
+    var terminatedProps: [String: Any] = ["reason": Self.terminationReason]
+    if let launch = appLaunchDate {
+      terminatedProps["session_hours"] = round(Date().timeIntervalSince(launch) / 360) / 10
+    }
+    AnalyticsService.shared.capture("app_terminated", terminatedProps)
     AnalyticsService.shared.flush()
+
+    let defaults = UserDefaults.standard
+    defaults.set(true, forKey: Self.lastRunCleanExitKey)
+    defaults.set(Self.terminationReason, forKey: Self.lastRunExitReasonKey)
+    defaults.set(Date(), forKey: Self.lastRunSeenAtKey)
+  }
+
+  // MARK: - Previous run
+
+  /// Describes how the last run ended, for `app_opened`:
+  /// - previous_exit: "clean" (went through normal quit), "unclean" (crash, force quit,
+  ///   power loss), or "first_run"
+  /// - previous_exit_reason: the quit reason when the exit was clean
+  /// - hours_since_previous_run: time since the last run was last seen alive
+  /// - system_uptime_minutes: a small number means the app opened right after the Mac
+  ///   started, which is how a launch-at-login start looks
+  private func previousRunProperties() -> [String: Any] {
+    let defaults = UserDefaults.standard
+    var props: [String: Any] = [
+      "system_uptime_minutes": Int(ProcessInfo.processInfo.systemUptime / 60)
+    ]
+
+    guard defaults.object(forKey: Self.lastRunCleanExitKey) != nil else {
+      props["previous_exit"] = "first_run"
+      return props
+    }
+
+    let wasClean = defaults.bool(forKey: Self.lastRunCleanExitKey)
+    props["previous_exit"] = wasClean ? "clean" : "unclean"
+    if wasClean {
+      props["previous_exit_reason"] =
+        defaults.string(forKey: Self.lastRunExitReasonKey) ?? "unknown"
+    }
+    if let lastSeen = defaults.object(forKey: Self.lastRunSeenAtKey) as? Date {
+      props["hours_since_previous_run"] = round(Date().timeIntervalSince(lastSeen) / 360) / 10
+    }
+    return props
+  }
+
+  /// Marks this run as in progress. If it never reaches applicationWillTerminate,
+  /// the next launch reports it as unclean.
+  private func markRunStarted() {
+    let defaults = UserDefaults.standard
+    defaults.set(false, forKey: Self.lastRunCleanExitKey)
+    defaults.removeObject(forKey: Self.lastRunExitReasonKey)
+    defaults.set(Date(), forKey: Self.lastRunSeenAtKey)
   }
 
   private func flushPendingDeepLinks() {
@@ -342,7 +434,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func sendHeartbeat() {
+    if analyticsConfigured {
+      AgentUsageTelemetryQueue.drain()
+      CLIVersionTelemetry.refreshIfStale()
+    }
     var props: [String: Any] = [:]
+    let appearance =
+      DayflowAppearance(
+        rawValue: UserDefaults.standard.string(forKey: DayflowAppearance.storageKey) ?? ""
+      ) ?? .system
+    // Match the app root, including onboarding's forced light appearance.
+    let effectiveColorScheme =
+      UserDefaults.standard.bool(forKey: "didOnboard")
+      ? appearance.colorScheme(system: SystemAppearanceObserver.currentColorScheme) : .light
+    props["appearance"] = appearance.rawValue
+    props["effective_appearance"] = effectiveColorScheme == .dark ? "dark" : "light"
     if let launch = appLaunchDate {
       let sessionHours = Date().timeIntervalSince(launch) / 3600
       props["session_hours"] = round(sessionHours * 10) / 10  // 1 decimal place
@@ -363,8 +469,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         props["timeline_mode"] = timelineMode
       }
     }
+    props.merge(ScreenCaptureMonitor.shared.heartbeatPropertiesAndReset()) { _, new in new }
+    props["launch_at_login"] = LaunchAtLoginManager.shared.statusName
     AnalyticsService.shared.capture("app_heartbeat", props)
     flushReferralUsage(reason: "heartbeat")
+    // Re-read so the next heartbeat reflects changes made in System Settings.
+    LaunchAtLoginManager.shared.refreshStatusInBackground()
+    UserDefaults.standard.set(Date(), forKey: Self.lastRunSeenAtKey)
   }
 
   private func trackReferralUsageRecordingChange(enabled: Bool) {

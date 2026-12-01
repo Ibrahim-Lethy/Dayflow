@@ -7,6 +7,7 @@
 //  • Still handles batching logic + DB status updates.
 //  • Keeps the public `AnalysisManaging` contract unchanged.
 //
+import AppKit
 import Foundation
 import GRDB
 import Sentry
@@ -49,8 +50,39 @@ final class AnalysisManager: AnalysisManaging {
   private var isProcessing = false
   private let queue = DispatchQueue(label: "com.dayflow.geminianalysis.queue", qos: .utility)
 
+  // Automatic catch-up: after any batch succeeds, failed batches from the last
+  // 24 hours are retried one at a time. The three properties below are only
+  // touched on `queue`.
+  private let maxAutomaticRetriesPerBatch = 3
+  private var automaticRetryCounts: [Int64: Int] = [:]
+  private var isCatchingUpFailedBatches = false
+  private var isManualRetryRunning = false
+  private var appActiveObserver: NSObjectProtocol?
+
+  // Batches the LLM is working on right now. The saved "processing" status
+  // can't answer that: it is left behind when the app quits mid-run.
+  private let inFlightLock = NSLock()
+  private var inFlightBatchIds = Set<Int64>()
+
+  func isBatchInFlight(_ batchId: Int64) -> Bool {
+    inFlightLock.lock()
+    defer { inFlightLock.unlock() }
+    return inFlightBatchIds.contains(batchId)
+  }
+
+  private func setBatchInFlight(_ batchId: Int64, _ isInFlight: Bool) {
+    inFlightLock.lock()
+    defer { inFlightLock.unlock() }
+    if isInFlight {
+      inFlightBatchIds.insert(batchId)
+    } else {
+      inFlightBatchIds.remove(batchId)
+    }
+  }
+
   func startAnalysisJob() {
     stopAnalysisJob()  // ensure single timer
+    startWatchingForInterruptions()
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       self.analysisTimer = Timer.scheduledTimer(
@@ -60,6 +92,26 @@ final class AnalysisManager: AnalysisManaging {
         userInfo: nil,
         repeats: true)
       self.triggerAnalysisNow()  // immediate run
+    }
+  }
+
+  /// Batches can't finish while the Mac sleeps or is offline. Stop them cleanly as it goes to
+  /// sleep, and retry what is waiting once it wakes or the internet is back.
+  private func startWatchingForInterruptions() {
+    ConnectivityMonitor.shared.start(
+      onWillSleep: { LLMService.cancelBatchesForSleep() },
+      onResume: { [weak self] reason in
+        self?.catchUpFailedBatches(reason: reason)
+      }
+    )
+
+    guard appActiveObserver == nil else { return }
+    // Coming back to Dayflow often means the user just fixed a provider somewhere else, so
+    // let the next batch try a held provider for real.
+    appActiveObserver = NotificationCenter.default.addObserver(
+      forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil
+    ) { _ in
+      ProviderHoldStore.shared.allowNextAttemptNow()
     }
   }
 
@@ -381,7 +433,137 @@ final class AnalysisManager: AnalysisManaging {
     }
   }
 
+  /// The Retry button's queue calls this so the automatic catch-up never
+  /// reprocesses batches at the same time as a manual retry.
+  func setManualRetryRunning(_ isRunning: Bool) {
+    // Pressing Retry means "try now", so a provider that was being left alone gets a real
+    // request again.
+    if isRunning {
+      ProviderHoldStore.shared.clearAll()
+    }
+    queue.async { [weak self] in
+      self?.isManualRetryRunning = isRunning
+    }
+  }
+
   @objc private func timerFired() { triggerAnalysisNow() }
+
+  // MARK: - Automatic catch-up of failed batches
+
+  /// A batch just succeeded, so the provider works again. Retry what failed
+  /// earlier so the user doesn't have to press Retry.
+  private func catchUpFailedBatchesAfterSuccess() {
+    catchUpFailedBatches(reason: "batch_succeeded")
+  }
+
+  /// Retries failed and waiting batches from the last 24 hours. Called after a success, and
+  /// when something that was in the way is gone: the Mac woke up, the internet came back, or
+  /// the user signed back in to their provider.
+  func catchUpFailedBatches(reason: String) {
+    queue.async { [weak self] in
+      guard let self else { return }
+      guard !self.isCatchingUpFailedBatches, !self.isManualRetryRunning else { return }
+
+      let batchIds = self.failedBatchIdsToRetryAutomatically()
+      guard !batchIds.isEmpty else { return }
+
+      self.isCatchingUpFailedBatches = true
+      print(
+        "🔁 [AnalysisManager] Catching up \(batchIds.count) failed batches (\(reason)): \(batchIds)"
+      )
+      self.retryFailedBatch(at: 0, in: batchIds)
+    }
+  }
+
+  /// Runs on `queue`. Retries one batch, then the next, and stops at the first
+  /// failure: if one fails the provider is likely broken again, so the rest wait
+  /// for the next success.
+  private func retryFailedBatch(at index: Int, in batchIds: [Int64]) {
+    guard index < batchIds.count, !isManualRetryRunning else {
+      isCatchingUpFailedBatches = false
+      return
+    }
+
+    // Re-check each batch: while the chain runs, newer batches can succeed and
+    // replace this batch's failed card, and retrying it would then write
+    // overlapping cards.
+    let batchId = batchIds[index]
+    guard failedBatchIdsToRetryAutomatically().contains(batchId) else {
+      retryFailedBatch(at: index + 1, in: batchIds)
+      return
+    }
+    automaticRetryCounts[batchId, default: 0] += 1
+    let attempt = automaticRetryCounts[batchId, default: 0]
+
+    reprocessBatch(batchId, stepHandler: { _ in }) { [weak self] result in
+      guard let self else { return }
+      let succeeded: Bool
+      var isStillWaiting = false
+      switch result {
+      case .success:
+        succeeded = true
+      case .failure(let error):
+        succeeded = false
+        // The batch wasn't sent, or sleep cut it short. That doesn't use up one of its tries.
+        isStillWaiting = error is BatchHeldError
+      }
+
+      if !isStillWaiting {
+        AnalyticsService.shared.capture(
+          "analysis_batch_auto_retried",
+          [
+            "batch_id": batchId,
+            "attempt": attempt,
+            "succeeded": succeeded,
+          ])
+      }
+
+      self.queue.async {
+        if succeeded {
+          self.automaticRetryCounts[batchId] = nil
+          self.retryFailedBatch(at: index + 1, in: batchIds)
+        } else {
+          if isStillWaiting {
+            self.automaticRetryCounts[batchId] = max(0, attempt - 1)
+          }
+          self.isCatchingUpFailedBatches = false
+        }
+      }
+    }
+  }
+
+  /// Failed batches from the last 24 hours that still show a failed card with
+  /// recordings behind it, oldest first, skipping any that already used up
+  /// their automatic tries. A batch left in "processing" by a quit mid-retry
+  /// counts as failed; one the LLM is working on right now does not.
+  private func failedBatchIdsToRetryAutomatically(now: Date = Date()) -> [Int64] {
+    let cutoff = Int(now.timeIntervalSince1970 - maxLookback)
+    let recentFailedBatches = store.allBatches()
+      .filter { $0.status == "failed" || $0.status == "processing" }
+      .filter { $0.start >= cutoff && !isBatchInFlight($0.id) }
+      .filter { automaticRetryCounts[$0.id, default: 0] < maxAutomaticRetriesPerBatch }
+      .sorted { $0.start < $1.start }
+    guard !recentFailedBatches.isEmpty else { return [] }
+
+    // Only batches whose failed card is still on the timeline. A later batch's
+    // cards can replace an older failed card, and retrying that batch would
+    // write overlapping cards.
+    let days = Set([
+      now.getDayInfoFor4AMBoundary().dayString,
+      now.addingTimeInterval(-maxLookback).getDayInfoFor4AMBoundary().dayString,
+    ])
+    var retryableBatchIds = Set<Int64>()
+    for day in days {
+      for card in store.fetchTimelineCards(forDay: day)
+      where TimelineActivityLoader.isRetryableFailedCard(card, storageManager: store) {
+        if let batchId = card.batchId {
+          retryableBatchIds.insert(batchId)
+        }
+      }
+    }
+
+    return recentFailedBatches.map(\.id).filter { retryableBatchIds.contains($0) }
+  }
 
   private func processRecordings() {
     guard !isProcessing else { return }
@@ -471,11 +653,13 @@ final class AnalysisManager: AnalysisManaging {
     ]
     SentryHelper.addBreadcrumb(breadcrumb)
 
+    setBatchInFlight(batchId, true)
     updateBatchStatus(batchId: batchId, status: "processing")
 
     llmService.processBatch(batchId, progressHandler: progressHandler) {
       [weak self] (result: Result<ProcessedBatchResult, Error>) in
       guard let self else { return }
+      self.setBatchInFlight(batchId, false)
 
       let now = Date()
       let currentDayInfo = now.getDayInfoFor4AMBoundary()
@@ -517,6 +701,7 @@ final class AnalysisManager: AnalysisManaging {
         )
 
         completion?(.success(()))
+        self.catchUpFailedBatchesAfterSuccess()
 
       case .failure(let err):
         print(
@@ -696,14 +881,23 @@ final class AnalysisManager: AnalysisManaging {
     }
 
     let batchStart = first.capturedDate
-    let batchEnd = last.capturedDate
 
-    let mergeCandidate = mergeCandidateForIdleBatch(startingAt: batchStart)
+    // Card times are whole minutes, matching the "h:mm a" strings shown on the card.
+    let previousCard = store.fetchTimelineCardEndingLast(
+      startingBefore: batchStart, excludingBatchId: batchId)
+    let mergeCandidate = previousCard.flatMap { idleMergeCandidate($0, batchStart: batchStart) }
     let mergeGapSeconds = mergeCandidate.map { max(0, first.capturedAt - $0.endTs) }
-    let replacementStart =
-      mergeCandidate.map {
-        Date(timeIntervalSince1970: TimeInterval($0.startTs))
-      } ?? batchStart
+    let cardEndTs = flooredToMinute(last.capturedAt)
+    // A new idle card starts where the previous card ends, so a real activity card keeps
+    // the minute they would otherwise share.
+    let cardStartTs =
+      mergeCandidate?.startTs
+      ?? max(flooredToMinute(first.capturedAt), previousCard?.endTs ?? 0)
+    guard cardEndTs > cardStartTs else {
+      return false
+    }
+    let cardStart = Date(timeIntervalSince1970: TimeInterval(cardStartTs))
+
     let idleMetadata = IdleCardMetadata(
       classifierVersion: assessment.classifierVersion,
       inputCoverageRatio: assessment.coverageRatio,
@@ -720,18 +914,20 @@ final class AnalysisManager: AnalysisManaging {
     )
 
     let idleCard = IdleBatchClassifier.makeIdleCard(
-      from: replacementStart,
-      to: batchEnd,
+      from: cardStart,
+      to: Date(timeIntervalSince1970: TimeInterval(cardEndTs)),
       metadata: idleMetadata
     )
-    let (insertedCardIds, deletedVideoPaths) = store.replaceTimelineCardsInRange(
-      from: replacementStart,
-      to: batchEnd,
-      with: [idleCard],
-      batchId: batchId
+    // Only this batch's own earlier cards are removed; other batches' cards are never touched.
+    let (savedCardId, deletedVideoPaths) = store.saveIdleBatchCard(
+      idleCard,
+      startTs: cardStartTs,
+      endTs: cardEndTs,
+      batchId: batchId,
+      extendingCardId: mergeCandidate?.id
     )
 
-    guard insertedCardIds.isEmpty == false else {
+    guard let savedCardId else {
       AnalyticsService.shared.capture(
         "analysis_batch_idle_shortcut_persist_failed",
         [
@@ -752,18 +948,15 @@ final class AnalysisManager: AnalysisManaging {
     StorageManager.shared.updateBatch(batchId, status: "analyzed", reason: "idle_shortcut_applied")
     StorageManager.shared.checkpoint(mode: .passive)
 
-    let cardStartTs = Int(replacementStart.timeIntervalSince1970)
-    let cardEndTs = Int(batchEnd.timeIntervalSince1970)
-
     var analyticsProps: [String: Any] = [
       "batch_id": Int(truncatingIfNeeded: batchId),
-      "card_id": Int(truncatingIfNeeded: insertedCardIds[0]),
+      "card_id": Int(truncatingIfNeeded: savedCardId),
       "card_title": idleCard.title,
       "card_category": idleCard.category,
       "card_start_ts": cardStartTs,
       "card_end_ts": cardEndTs,
       "card_duration_seconds": max(0, cardEndTs - cardStartTs),
-      "card_day": replacementStart.getDayInfoFor4AMBoundary().dayString,
+      "card_day": cardStart.getDayInfoFor4AMBoundary().dayString,
       "batch_duration_seconds": assessment.batchDurationSeconds,
       "batch_start_ts": first.capturedAt,
       "batch_end_ts": last.capturedAt,
@@ -794,17 +987,14 @@ final class AnalysisManager: AnalysisManaging {
     return true
   }
 
-  private func mergeCandidateForIdleBatch(startingAt batchStart: Date)
+  /// The previous card, if it's an idle card this batch should extend instead of adding a new one.
+  /// The gap can be negative when the previous card's end was rounded up past the batch start.
+  private func idleMergeCandidate(_ previousCard: TimelineCardWithTimestamps, batchStart: Date)
     -> TimelineCardWithTimestamps?
   {
-    guard let previousCard = store.fetchLastTimelineCard(endingBefore: batchStart) else {
-      return nil
-    }
-
     let batchDay = batchStart.getDayInfoFor4AMBoundary().dayString
     let gapSeconds = Int(batchStart.timeIntervalSince1970) - previousCard.endTs
     guard
-      gapSeconds >= 0,
       gapSeconds < IdleBatchRules.mergeGapSeconds,
       previousCard.day == batchDay,
       normalizedIdleValue(previousCard.category) == "idle",
@@ -814,6 +1004,10 @@ final class AnalysisManager: AnalysisManaging {
     }
 
     return previousCard
+  }
+
+  private func flooredToMinute(_ timestamp: Int) -> Int {
+    timestamp - timestamp % 60
   }
 
   private func normalizedIdleValue(_ value: String) -> String {

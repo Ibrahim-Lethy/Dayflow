@@ -77,7 +77,16 @@ final class SilentUserDriver: NSObject, SPUUserDriver {
   }
 
   func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
-    reply(.dismiss)
+    if DayflowLocalPolicy.isEnabled {
+      reply(.dismiss)
+      return
+    }
+    print("[Sparkle] Ready to install; allowing termination")
+    Task { @MainActor in
+      AppDelegate.permitTermination(reason: "update_install")
+      AnalyticsService.shared.capture("sparkle_install_ready")
+      reply(.install)
+    }
   }
 
   func showInstallingUpdate(

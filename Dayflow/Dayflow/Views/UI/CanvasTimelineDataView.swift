@@ -6,8 +6,7 @@ import SwiftUI
 
 private let cachedTimeFormatter: DateFormatter = {
   let formatter = DateFormatter()
-  formatter.dateFormat = "h:mm a"
-  formatter.locale = Locale(identifier: "en_US_POSIX")
+  formatter.timeStyle = .short
   return formatter
 }()
 
@@ -15,17 +14,6 @@ private struct CanvasConfig {
   static let timeColumnWidth: CGFloat = 60
   static let startHour: Int = 4  // 4 AM baseline
   static let endHour: Int = 28  // 4 AM next day
-}
-
-private struct TimelineCardsLayerFramePreferenceKey: PreferenceKey {
-  static var defaultValue: CGRect = .zero
-
-  static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-    let next = nextValue()
-    if next != .zero {
-      value = next
-    }
-  }
 }
 
 // Positioned activity for Canvas rendering
@@ -57,7 +45,7 @@ struct CanvasTimelineDataView: View {
   @Binding var hasAnyActivities: Bool
   @Binding var refreshTrigger: Int
   let weeklyHoursFrame: CGRect
-  @Binding var weeklyHoursIntersectsCard: Bool
+  let footerState: TimelineFooterState
   let contentLeadingInset: CGFloat
   let hourHeight: CGFloat
   let cardTextFontSize: CGFloat
@@ -73,11 +61,14 @@ struct CanvasTimelineDataView: View {
   let cardHoverScale: CGFloat
   let cardPressedScale: CGFloat
   var onDoubleClickEmptySlot: (Date) -> Void = { _ in }
+  // Categories turned off in the chip row; their cards render dimmed.
+  var mutedCategoryKeys: Set<String> = []
 
+  @Environment(\.dayflowTheme) private var theme
   @State private var selectedCardId: String? = nil
   @State private var positionedActivities: [CanvasPositionedActivity] = []
   @State private var recordingProjection: TimelineRecordingProjectionWindow?
-  @State private var cardsLayerFrame: CGRect = .zero
+  @State private var scrollGeometry = TimelineScrollGeometry()
   @State private var refreshTimer: Timer?
   @State private var didInitialScrollInView: Bool = false
   // Gate the ScrollView's visibility on whether the initial auto-scroll has
@@ -88,6 +79,9 @@ struct CanvasTimelineDataView: View {
   @State private var loadTask: Task<Void, Never>?
   // Staggered entrance animation state (Emil Kowalski principle: sequential reveal)
   @State private var cardEntranceProgress: [String: Bool] = [:]
+  // Plain reference box: mutating it never invalidates body, so hover
+  // tracking cannot itself trigger a re-render during mouse handling.
+  @State private var cardsHover = CardsHoverTracker()
   @ObservedObject private var pauseManager = PauseManager.shared
   @EnvironmentObject private var categoryStore: CategoryStore
   @EnvironmentObject private var appState: AppState
@@ -150,12 +144,8 @@ struct CanvasTimelineDataView: View {
       ) { _ in
         handleDayTimelineDidBecomeActive()
       }
-      .onPreferenceChange(TimelineCardsLayerFramePreferenceKey.self) { frame in
-        cardsLayerFrame = frame
-        updateWeeklyHoursIntersection()
-      }
       .onChange(of: weeklyHoursFrame) {
-        updateWeeklyHoursIntersection()
+        updateFooterState()
       }
   }
 
@@ -223,7 +213,7 @@ struct CanvasTimelineDataView: View {
     stopRefreshTimer()
     loadTask?.cancel()
     loadTask = nil
-    weeklyHoursIntersectsCard = false
+    footerState.clearCardOverlap()
   }
 
   private func handleDayTimelineDidBecomeActive() {
@@ -260,16 +250,26 @@ struct CanvasTimelineDataView: View {
         .zIndex(10)
     }
     .frame(height: timelineHeight)
+    // The one place scroll position is read. Everything inside the content
+    // sits at a known offset from its top-left, so the footer overlap is
+    // computed from this single frame instead of measuring each label/card.
+    .onGeometryChange(for: CGRect.self) { proxy in
+      proxy.frame(in: .named("TimelinePane"))
+    } action: { frame in
+      scrollGeometry.contentFrame = frame
+      updateFooterState()
+    }
     .padding(.leading, contentLeadingInset)
     .background(Color.clear)
   }
 
+  // Figma draws each hour line as a dashed hairline.
   private var hourLines: some View {
     VStack(spacing: 0) {
       ForEach(0..<(CanvasConfig.endHour - CanvasConfig.startHour), id: \.self) { _ in
         VStack(spacing: 0) {
-          Rectangle()
-            .fill(Color.black.opacity(0.1))
+          DashedHorizontalLine()
+            .stroke(theme.hourLine, style: StrokeStyle(lineWidth: 0.75, dash: [2, 2]))
             .frame(height: 0.75)
           Spacer()
         }
@@ -278,13 +278,24 @@ struct CanvasTimelineDataView: View {
     }
   }
 
+  /// Hour labels for hours that haven't happened yet (today only) are dimmed.
+  private func hourLabelColor(for hour: Int) -> Color {
+    guard timelineIsToday(selectedDate) else { return theme.hourLabel }
+    let now = Calendar.current.component(.hour, from: Date())
+    let nowIndex =
+      now >= CanvasConfig.startHour
+      ? now - CanvasConfig.startHour : (24 - CanvasConfig.startHour) + now
+    let hourIndex = hour - CanvasConfig.startHour
+    return hourIndex > nowIndex ? theme.hourLabelFuture : theme.hourLabel
+  }
+
   private var timeColumn: some View {
     VStack(spacing: 0) {
       ForEach(CanvasConfig.startHour..<CanvasConfig.endHour, id: \.self) { hour in
         let hourIndex = hour - CanvasConfig.startHour
         Text(formatHour(hour))
           .font(.custom("Figtree", size: timeLabelFontSize))
-          .foregroundColor(Color(hex: "594838"))
+          .foregroundColor(hourLabelColor(for: hour))
           .padding(.trailing, 5)
           .padding(.top, 2)
           .frame(width: CanvasConfig.timeColumnWidth, alignment: .trailing)
@@ -292,14 +303,11 @@ struct CanvasTimelineDataView: View {
           .lineLimit(1)
           .minimumScaleFactor(0.95)
           .allowsTightening(true)
-          .background(
-            GeometryReader { proxy in
-              Color.clear.preference(
-                key: TimelineTimeLabelFramesPreferenceKey.self,
-                value: [proxy.frame(in: .named("TimelinePane"))]
-              )
-            }
-          )
+          .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+          } action: { height in
+            scrollGeometry.timeLabelHeight = height
+          }
           .frame(height: hourHeight, alignment: .top)
           .offset(y: -8)
           .id("hour-\(hourIndex)")
@@ -313,84 +321,95 @@ struct CanvasTimelineDataView: View {
     .pointingHandCursor(enabled: selectedCardId != nil || selectedActivity != nil)
   }
 
+  @ViewBuilder
+  private func positionCard<Content: View>(_ card: Content, item: CanvasPositionedActivity)
+    -> some View
+  {
+    if item.overlapColumnCount > 1 {
+      GeometryReader { proxy in
+        let gap: CGFloat = 3
+        let columns = CGFloat(item.overlapColumnCount)
+        let width = max(0, (proxy.size.width - (columns - 1) * gap) / columns)
+        card
+          .frame(width: width, height: item.height)
+          .offset(x: CGFloat(item.overlapColumn) * (width + gap))
+      }
+      .frame(height: item.height)
+    } else {
+      card
+        .frame(maxWidth: .infinity)
+        .frame(height: item.height)
+    }
+  }
+
+  // Keep geometry reads limited to overlapping activities so scrolling doesn't rebuild every card.
   private var cardsLayer: some View {
-    GeometryReader { geo in
-      ZStack(alignment: .topLeading) {
-        Color.clear
-          .contentShape(Rectangle())
-          .onTapGesture {
-            clearSelection()
-          }
-          .gesture(
-            SpatialTapGesture(count: 2).onEnded { value in
-              let dayStart = selectedDate.getDayInfoFor4AMBoundary().startOfDay
-              let minutes = max(0, min(24 * 60 - 1,
-                Int(value.location.y / pixelsPerMinute)))
-              let clicked = dayStart.addingTimeInterval(TimeInterval(minutes * 60))
-              if clicked < Date() { onDoubleClickEmptySlot(clicked) }
-            }
-          )
-          .pointingHandCursor(enabled: selectedCardId != nil || selectedActivity != nil)
-        ForEach(Array(positionedActivities.enumerated()), id: \.element.id) { index, item in
-          let isVisible = cardEntranceProgress[item.id] ?? false
-          CanvasActivityCard(
-            title: item.title,
-            time: item.timeLabel,
-            height: item.height,
-            durationMinutes: item.durationMinutes,
-            style: style(for: item.categoryName),
-            isSelected: selectedCardId == item.id,
-            isSystemCategory: item.categoryName.trimmingCharacters(in: .whitespacesAndNewlines)
-              .caseInsensitiveCompare("System") == .orderedSame,
-            isBackupGenerated: item.activity.isBackupGenerated == true,
-            onTap: {
-              if selectedCardId == item.id {
-                clearSelection()
-              } else {
-                selectedCardId = item.id
-                selectedActivity = item.activity
-              }
-            },
-            faviconPrimaryRaw: item.faviconPrimaryRaw,
-            faviconSecondaryRaw: item.faviconSecondaryRaw,
-            faviconPrimaryHost: item.faviconPrimaryHost,
-            faviconSecondaryHost: item.faviconSecondaryHost,
-            statusLine: retryCoordinator.statusLine(for: item.batchIds),
-            failureCount: item.failureCount,
-            fontSize: cardTextFontSize,
-            fontWeight: cardTextFontWeight,
-            iconLeadingInset: cardIconLeadingInset,
-            iconTextSpacing: cardIconTextSpacing,
-            faviconSize: cardFaviconSize,
-            faviconVerticalOffset: cardFaviconVerticalOffset,
-            compactDurationThreshold: cardCompactDurationThreshold,
-            compactVerticalPadding: cardCompactVerticalPadding,
-            normalVerticalPadding: cardNormalVerticalPadding,
-            hoverScale: cardHoverScale,
-            pressedScale: cardPressedScale
-          )
-          .frame(
-            width: max(0, (geo.size.width - CGFloat(item.overlapColumnCount - 1) * 3)
-              / CGFloat(item.overlapColumnCount)),
-            height: item.height
-          )
-          .position(
-            x: CGFloat(item.overlapColumn) *
-              ((geo.size.width - CGFloat(item.overlapColumnCount - 1) * 3)
-                / CGFloat(item.overlapColumnCount) + 3)
-              + ((geo.size.width - CGFloat(item.overlapColumnCount - 1) * 3)
-                / CGFloat(item.overlapColumnCount)) / 2,
-            y: item.yPosition + (item.height / 2)
-          )
-          // Staggered entrance animation (Emil Kowalski: sequential reveal creates polish)
-          .opacity(isVisible ? 1 : 0)
-          .offset(x: isVisible ? 0 : 12)
-          .animation(
-            .spring(response: 0.35, dampingFraction: 0.8)
-              .delay(Double(index) * 0.03),  // 30ms stagger between cards
-            value: isVisible
-          )
+    ZStack(alignment: .topLeading) {
+      Color.clear
+        .contentShape(Rectangle())
+        .onTapGesture {
+          clearSelection()
         }
+        .gesture(
+          SpatialTapGesture(count: 2).onEnded { value in
+            let dayStart = selectedDate.getDayInfoFor4AMBoundary().startOfDay
+            let minutes = max(0, min(24 * 60 - 1, Int(value.location.y / pixelsPerMinute)))
+            let clicked = dayStart.addingTimeInterval(TimeInterval(minutes * 60))
+            if clicked < Date() { onDoubleClickEmptySlot(clicked) }
+          }
+        )
+        .pointingHandCursor(enabled: selectedCardId != nil || selectedActivity != nil)
+      ForEach(Array(positionedActivities.enumerated()), id: \.element.id) { index, item in
+        let isVisible = cardEntranceProgress[item.id] ?? false
+        let card = CanvasActivityCard(
+          title: item.title,
+          time: item.timeLabel,
+          height: item.height,
+          durationMinutes: item.durationMinutes,
+          style: style(for: item.categoryName),
+          isSelected: selectedCardId == item.id,
+          isSystemCategory: item.categoryName.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare("System") == .orderedSame,
+          isBackupGenerated: item.activity.isBackupGenerated == true,
+          onTap: {
+            if selectedCardId == item.id {
+              clearSelection()
+            } else {
+              selectedCardId = item.id
+              selectedActivity = item.activity
+            }
+          },
+          faviconPrimaryRaw: item.faviconPrimaryRaw,
+          faviconSecondaryRaw: item.faviconSecondaryRaw,
+          faviconPrimaryHost: item.faviconPrimaryHost,
+          faviconSecondaryHost: item.faviconSecondaryHost,
+          statusLine: retryCoordinator.statusLine(for: item.batchIds),
+          failureCount: item.failureCount,
+          waitingTitle: item.activity.waitingTitle,
+          fontSize: cardTextFontSize,
+          fontWeight: cardTextFontWeight,
+          iconLeadingInset: cardIconLeadingInset,
+          iconTextSpacing: cardIconTextSpacing,
+          faviconSize: cardFaviconSize,
+          faviconVerticalOffset: cardFaviconVerticalOffset,
+          compactDurationThreshold: cardCompactDurationThreshold,
+          compactVerticalPadding: cardCompactVerticalPadding,
+          normalVerticalPadding: cardNormalVerticalPadding,
+          hoverScale: cardHoverScale,
+          pressedScale: cardPressedScale
+        )
+        positionCard(card, item: item)
+        .offset(y: item.yPosition)
+        .opacity(mutedCategoryKeys.contains(categoryFilterKey(item.categoryName)) ? 0.25 : 1)
+        .animation(.easeOut(duration: 0.15), value: mutedCategoryKeys)
+        // Staggered entrance animation (Emil Kowalski: sequential reveal creates polish)
+        .opacity(isVisible ? 1 : 0)
+        .offset(x: isVisible ? 0 : 12)
+        .animation(
+          .spring(response: 0.35, dampingFraction: 0.8)
+            .delay(Double(index) * 0.03),  // 30ms stagger between cards
+          value: isVisible
+        )
       }
     }
     // `.clipped()` was here previously with the comment "Prevent shadows/
@@ -401,14 +420,15 @@ struct CanvasTimelineDataView: View {
     // behavior or the weekly-hours-footer overlap logic — those are the
     // paths most likely to have depended on the old clipping.
     .frame(minWidth: 0, maxWidth: .infinity)
-    .background(
-      GeometryReader { proxy in
-        Color.clear.preference(
-          key: TimelineCardsLayerFramePreferenceKey.self,
-          value: proxy.frame(in: .named("TimelinePane"))
-        )
+    .onHover { hovering in
+      cardsHover.isHovering = hovering
+      guard !hovering, cardsHover.pendingRefresh else { return }
+      cardsHover.pendingRefresh = false
+      // Leave the mouse event before mutating the card list.
+      DispatchQueue.main.async {
+        loadActivities(animate: false, deferWhileHovering: true)
       }
-    )
+    }
   }
 
   private var mainTimelineRow: some View {
@@ -428,13 +448,13 @@ struct CanvasTimelineDataView: View {
         timelineStatusCard(
           height: projectionHeight,
           yPosition: calculateYPosition(for: projection.start) + 1,
-          gradient: recordingStatusGradient,
-          gradientOpacity: 0.70,
-          baseColor: Color(hex: "D9C6BA"),
-          strokeColor: Color.white.opacity(0.52),
-          strokeWidth: 0.75,
-          shadowColor: .black.opacity(0.10),
-          shadowRadius: 4
+          gradient: theme.generatingGradient,
+          gradientOpacity: 1.0,
+          baseColor: theme.panelSolid,
+          strokeColor: .clear,
+          strokeWidth: 0,
+          shadowColor: .clear,
+          shadowRadius: 0
         ) {
           if !isCompactProjection {
             generatingStatusText
@@ -445,13 +465,13 @@ struct CanvasTimelineDataView: View {
         timelineStatusCard(
           height: projectionHeight,
           yPosition: calculateYPosition(for: projection.start) + 1,
-          gradient: pausedStatusGradient,
+          gradient: theme.pausedCardGradient,
           gradientOpacity: 1.0,
-          baseColor: .clear,
-          strokeColor: .white,
-          strokeWidth: 1,
-          shadowColor: .black.opacity(0.03),
-          shadowRadius: 2,
+          baseColor: theme.panelSolid,
+          strokeColor: theme.cardBorder.opacity(0.6),
+          strokeWidth: 0.5,
+          shadowColor: .clear,
+          shadowRadius: 0,
           onTap: handlePausedStatusCardTap
         ) {
           pausedStatusText
@@ -461,13 +481,13 @@ struct CanvasTimelineDataView: View {
         timelineStatusCard(
           height: projectionHeight,
           yPosition: calculateYPosition(for: projection.start) + 1,
-          gradient: pausedStatusGradient,
+          gradient: theme.pausedCardGradient,
           gradientOpacity: 1.0,
-          baseColor: .clear,
-          strokeColor: .white,
-          strokeWidth: 1,
-          shadowColor: .black.opacity(0.03),
-          shadowRadius: 2,
+          baseColor: theme.panelSolid,
+          strokeColor: theme.cardBorder.opacity(0.6),
+          strokeWidth: 0.5,
+          shadowColor: .clear,
+          shadowRadius: 0,
           onTap: handlePausedStatusCardTap
         ) {
           stoppedStatusText
@@ -528,30 +548,6 @@ struct CanvasTimelineDataView: View {
     .allowsHitTesting(onTap != nil)
   }
 
-  private var recordingStatusGradient: LinearGradient {
-    LinearGradient(
-      stops: [
-        .init(color: Color(hex: "5E7FC0"), location: 0.00),
-        .init(color: Color(hex: "D88ECE"), location: 0.35),
-        .init(color: Color(hex: "FFC19E"), location: 0.68),
-        .init(color: Color(hex: "FFEDE0"), location: 1.00),
-      ],
-      startPoint: .leading,
-      endPoint: .trailing
-    )
-  }
-
-  private var pausedStatusGradient: LinearGradient {
-    LinearGradient(
-      stops: [
-        .init(color: Color(hex: "F7E6D5"), location: 0.13),
-        .init(color: Color(hex: "DADEE4"), location: 1.00),
-      ],
-      startPoint: .leading,
-      endPoint: .trailing
-    )
-  }
-
   private var generatingStatusText: some View {
     HStack(spacing: 8) {
       TimelineThinkingSpinner(
@@ -574,14 +570,16 @@ struct CanvasTimelineDataView: View {
   private var pausedStatusText: some View {
     statusText(
       iconName: "pause.fill",
-      message: "Dayflow is paused. Click 'Resume' to generate new activity cards."
+      message: String(
+        localized: "Dayflow is paused. Click 'Resume' to generate new activity cards.")
     )
   }
 
   private var stoppedStatusText: some View {
     statusText(
       iconName: "play.fill",
-      message: "Dayflow isn't recording. Click 'Resume' to generate new activity cards."
+      message: String(
+        localized: "Dayflow isn't recording. Click 'Resume' to generate new activity cards.")
     )
   }
 
@@ -589,7 +587,7 @@ struct CanvasTimelineDataView: View {
     HStack(spacing: 10) {
       Image(systemName: iconName)
         .font(.system(size: 11, weight: .semibold))
-        .foregroundColor(Color(hex: "888D95"))
+        .foregroundColor(theme.pausedCardText)
       Text(message)
     }
     .font(
@@ -598,7 +596,7 @@ struct CanvasTimelineDataView: View {
     )
     .lineSpacing(2.4)
     .tracking(0)
-    .foregroundColor(Color(hex: "888D95"))
+    .foregroundColor(theme.pausedCardText)
     .lineLimit(1)
     .truncationMode(.tail)
   }
@@ -640,7 +638,11 @@ struct CanvasTimelineDataView: View {
     return config
   }
 
-  private func loadActivities(animate: Bool = true) {
+  /// `deferWhileHovering`: background refreshes must not swap the card
+  /// ForEach's items out from under the pointer. AppKit's mouseMoved hit-test
+  /// can land mid-update and abort in AttributeGraph ("deleting updating
+  /// attribute"), so hold the result until the pointer leaves the cards.
+  private func loadActivities(animate: Bool = true, deferWhileHovering: Bool = false) {
     // Cancel any in-flight database read to prevent query pileup
     loadTask?.cancel()
 
@@ -727,6 +729,11 @@ struct CanvasTimelineDataView: View {
       }
 
       await MainActor.run {
+        if deferWhileHovering && self.cardsHover.isHovering {
+          self.cardsHover.pendingRefresh = true
+          return
+        }
+        self.cardsHover.pendingRefresh = false
         if animate {
           // Clear entrance progress for new activities (triggers stagger animation)
           self.cardEntranceProgress = [:]
@@ -739,7 +746,7 @@ struct CanvasTimelineDataView: View {
         {
           clearSelection()
         }
-        self.updateWeeklyHoursIntersection()
+        self.updateFooterState()
 
         if animate {
           // Trigger staggered entrance animation after a brief layout delay
@@ -764,45 +771,50 @@ struct CanvasTimelineDataView: View {
     }
   }
 
-  private func updateWeeklyHoursIntersection() {
-    guard weeklyHoursFrame != .zero,
-      cardsLayerFrame != .zero,
-      weeklyHoursFrame.intersects(cardsLayerFrame)
-    else {
-      if weeklyHoursIntersectsCard {
-        weeklyHoursIntersectsCard = false
-      }
-      return
+  /// Tells the footer whether an hour label or a card is under it. Every
+  /// label and card sits at a known offset inside the scroll content, so their
+  /// on-screen frames come from the content frame alone, with no per-view
+  /// measuring while scrolling.
+  private func updateFooterState() {
+    let contentFrame = scrollGeometry.contentFrame
+    guard contentFrame != .zero else { return }
+
+    let cardsMinX = contentFrame.minX + CanvasConfig.timeColumnWidth
+    let cardsWidth = max(0, contentFrame.width - CanvasConfig.timeColumnWidth)
+
+    // Matches timeColumn: each label starts at its hour row and is nudged up 8pt.
+    let labelFrames = (0..<(CanvasConfig.endHour - CanvasConfig.startHour)).map { hourIndex in
+      CGRect(
+        x: contentFrame.minX,
+        y: contentFrame.minY + CGFloat(hourIndex) * hourHeight - 8,
+        width: CanvasConfig.timeColumnWidth,
+        height: scrollGeometry.timeLabelHeight
+      )
     }
 
-    let intersectsTimelineCard = positionedActivities.contains { item in
-      let cardFrame = CGRect(
-        x: cardsLayerFrame.minX,
-        y: cardsLayerFrame.minY + item.yPosition,
-        width: cardsLayerFrame.width,
+    var cardFrames = positionedActivities.map { item in
+      CGRect(
+        x: cardsMinX,
+        y: contentFrame.minY + item.yPosition,
+        width: cardsWidth,
         height: item.height
       )
-      return cardFrame.intersects(weeklyHoursFrame)
     }
-
-    let intersectsStatusCard: Bool
     if let projection = recordingProjection {
-      let statusFrame = CGRect(
-        x: cardsLayerFrame.minX,
-        y: cardsLayerFrame.minY + calculateYPosition(for: projection.start) + 1,
-        width: cardsLayerFrame.width,
-        height: recordingProjectionHeight(for: projection)
-      )
-      intersectsStatusCard = statusFrame.intersects(weeklyHoursFrame)
-    } else {
-      intersectsStatusCard = false
+      cardFrames.append(
+        CGRect(
+          x: cardsMinX,
+          y: contentFrame.minY + calculateYPosition(for: projection.start) + 1,
+          width: cardsWidth,
+          height: recordingProjectionHeight(for: projection)
+        ))
     }
 
-    let intersects = intersectsTimelineCard || intersectsStatusCard
-
-    if weeklyHoursIntersectsCard != intersects {
-      weeklyHoursIntersectsCard = intersects
-    }
+    footerState.update(
+      footerFrame: weeklyHoursFrame,
+      labelFrames: labelFrames,
+      cardFrames: cardFrames
+    )
   }
 
   private func recordingProjectionHeight(for projection: TimelineRecordingProjectionWindow)
@@ -816,7 +828,7 @@ struct CanvasTimelineDataView: View {
   private func startRefreshTimer() {
     stopRefreshTimer()
     refreshTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { _ in
-      loadActivities(animate: false)
+      loadActivities(animate: false, deferWhileHovering: true)
     }
   }
 
@@ -843,10 +855,10 @@ struct CanvasTimelineDataView: View {
 
   private func formatHour(_ hour: Int) -> String {
     let normalizedHour = hour >= 24 ? hour - 24 : hour
-    let adjustedHour =
-      normalizedHour > 12 ? normalizedHour - 12 : (normalizedHour == 0 ? 12 : normalizedHour)
-    let period = normalizedHour >= 12 ? "PM" : "AM"
-    return "\(adjustedHour):00 \(period)"
+    let date =
+      Calendar.current.date(bySettingHour: normalizedHour, minute: 0, second: 0, of: Date())
+      ?? Date()
+    return cachedTimeFormatter.string(from: date)
   }
 
   private func formatRange(start: Date, end: Date) -> String {
@@ -867,11 +879,20 @@ struct CanvasTimelineDataView: View {
     let baseNSColor = NSColor(hex: category.colorHex) ?? NSColor(hex: "#4F80EB") ?? .systemBlue
 
     return CanvasActivityCardStyle(
-      text: Color.black.opacity(0.9),
-      time: Color.black.opacity(0.7),
+      text: theme.cardTitle,
+      time: theme.cardTime,
       accent: Color(nsColor: baseNSColor),
       isIdle: category.isIdle
     )
+  }
+}
+
+private struct DashedHorizontalLine: Shape {
+  func path(in rect: CGRect) -> Path {
+    var path = Path()
+    path.move(to: CGPoint(x: rect.minX, y: rect.midY))
+    path.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
+    return path
   }
 }
 
@@ -914,7 +935,6 @@ extension CanvasTimelineDataView {
     @State private var selected: TimelineActivity? = nil
     @State private var tick: Int = 0
     @State private var refresh: Int = 0
-    @State private var weeklyHoursIntersectsCard = false
     var body: some View {
       CanvasTimelineDataView(
         selectedDate: $date,
@@ -923,7 +943,7 @@ extension CanvasTimelineDataView {
         hasAnyActivities: .constant(true),
         refreshTrigger: $refresh,
         weeklyHoursFrame: .zero,
-        weeklyHoursIntersectsCard: $weeklyHoursIntersectsCard,
+        footerState: TimelineFooterState(),
         contentLeadingInset: 0,
         hourHeight: TimelineScale.hourHeight,
         cardTextFontSize: TimelineTypography.cardTextFontSize,
@@ -946,4 +966,10 @@ extension CanvasTimelineDataView {
     }
   }
   return PreviewWrapper()
+}
+
+// Only touched on the main thread (onHover and MainActor.run in loadActivities).
+private final class CardsHoverTracker {
+  var isHovering = false
+  var pendingRefresh = false
 }

@@ -160,7 +160,7 @@ extension GeminiDirectProvider {
     var finalResponse = ""
     var finalCards: [ActivityCardData] = []
 
-    var modelState = ModelRunState(models: modelPreference.orderedModels)
+    var modelState = ModelRunState(models: modelsToTry)
     let callGroupId = UUID().uuidString
 
     while attempt < maxRetries {
@@ -257,14 +257,12 @@ extension GeminiDirectProvider {
         lastError = error
         print("❌ Attempt \(attempt + 1) failed: \(error.localizedDescription)")
 
-        var appliedFallback = false
         if let nsError = error as NSError?,
           nsError.domain == "GeminiError",
           Self.capacityErrorCodes.contains(nsError.code),
           let transition = modelState.advance()
         {
 
-          appliedFallback = true
           let reason = fallbackReason(for: nsError.code)
           print("↔️ Switching to \(transition.to.rawValue) after \(nsError.code)")
 
@@ -280,30 +278,31 @@ extension GeminiDirectProvider {
                 "batch_id": batchId as Any,
               ])
           }
+
+          // Moving to the next model doesn't use up a retry, so every model in the chain gets tried.
+          continue
         }
 
-        if !appliedFallback {
-          // Normal error handling with backoff
-          let strategy = classifyError(error)
+        // Normal error handling with backoff
+        let strategy = classifyError(error)
 
-          // Check if we should retry
-          if strategy == .noRetry || attempt >= maxRetries - 1 {
-            print("🚫 Not retrying: strategy=\(strategy), attempt=\(attempt + 1)/\(maxRetries)")
-            throw error
-          }
+        // Check if we should retry
+        if strategy == .noRetry || attempt >= maxRetries - 1 {
+          print("🚫 Not retrying: strategy=\(strategy), attempt=\(attempt + 1)/\(maxRetries)")
+          throw error
+        }
 
-          // Apply appropriate delay based on error type
-          let delay = delayForStrategy(strategy, attempt: attempt)
-          if delay > 0 {
-            print(
-              "⏳ Waiting \(String(format: "%.1f", delay))s before retry (strategy: \(strategy))")
-            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-          }
+        // Apply appropriate delay based on error type
+        let delay = delayForStrategy(strategy, attempt: attempt)
+        if delay > 0 {
+          print(
+            "⏳ Waiting \(String(format: "%.1f", delay))s before retry (strategy: \(strategy))")
+          try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        }
 
-          // For non-validation errors, reset to base prompt
-          if strategy != .enhancedPrompt {
-            actualPromptUsed = basePrompt
-          }
+        // For non-validation errors, reset to base prompt
+        if strategy != .enhancedPrompt {
+          actualPromptUsed = basePrompt
         }
       }
 
@@ -332,8 +331,20 @@ extension GeminiDirectProvider {
     return (finalCards, log)
   }
 
+  /// A video the request reads alongside the prompt, as an uploaded Files API reference.
+  struct GeminiVideoInput {
+    let fileURI: String
+    let mimeType: String
+  }
+
+  /// Requests timeline cards. The two-step path sends only `prompt`; the one-step timeline also
+  /// sends the batch video and puts its rules in `systemInstruction`.
   func geminiCardsRequest(
-    prompt: String, batchId: Int64?, groupId: String, model: GeminiModel, attempt: Int
+    prompt: String, batchId: Int64?, groupId: String, model: GeminiModel, attempt: Int,
+    video: GeminiVideoInput? = nil,
+    systemInstruction: String? = nil,
+    thinkingLevel: String = "high",
+    operation: String = "generate_activity_cards"
   ) async throws -> String {
     let distractionSchema: [String: Any] = [
       "type": "OBJECT",
@@ -378,17 +389,27 @@ extension GeminiDirectProvider {
       ],
     ]
 
-    let generationConfig: [String: Any] = [
+    var generationConfig: [String: Any] = [
       "maxOutputTokens": 65536,
       "responseMimeType": "application/json",
       "responseSchema": cardSchema,
-      "thinkingConfig": ["thinkingLevel": "high"],
+      "thinkingConfig": ["thinkingLevel": thinkingLevel],
     ]
 
-    let requestBody: [String: Any] = [
-      "contents": [["parts": [["text": prompt]]]],
+    var parts: [[String: Any]] = []
+    if let video {
+      parts.append(["file_data": ["mime_type": video.mimeType, "file_uri": video.fileURI]])
+      generationConfig["mediaResolution"] = "MEDIA_RESOLUTION_HIGH"
+    }
+    parts.append(["text": prompt])
+
+    var requestBody: [String: Any] = [
+      "contents": [["parts": parts]],
       "generationConfig": generationConfig,
     ]
+    if let systemInstruction {
+      requestBody["systemInstruction"] = ["parts": [["text": systemInstruction]]]
+    }
 
     // Single API call (retry logic handled by outer loop in generateActivityCards)
     let urlWithKey = endpointForModel(model) + "?key=\(apiKey)"
@@ -430,7 +451,7 @@ extension GeminiDirectProvider {
         provider: "gemini",
         providerID: LLMProviderID.gemini.rawValue,
         model: modelName,
-        operation: "generate_activity_cards",
+        operation: operation,
         requestMethod: request.httpMethod,
         requestURL: request.url,
         requestHeaders: request.allHTTPHeaderFields,
@@ -474,6 +495,7 @@ extension GeminiDirectProvider {
         )
         logGeminiFailure(
           context: "cards.httpError", attempt: attempt, response: response, data: data, error: nil)
+        noteModelRefused(model, status: httpResponse.statusCode, body: data)
         throw NSError(
           domain: "GeminiError", code: httpResponse.statusCode,
           userInfo: [NSLocalizedDescriptionKey: errorMessage])
@@ -547,7 +569,7 @@ extension GeminiDirectProvider {
           provider: "gemini",
           providerID: LLMProviderID.gemini.rawValue,
           model: modelName,
-          operation: "generate_activity_cards",
+          operation: operation,
           requestMethod: request.httpMethod,
           requestURL: request.url,
           requestHeaders: request.allHTTPHeaderFields,

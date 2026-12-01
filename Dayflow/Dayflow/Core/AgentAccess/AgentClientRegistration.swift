@@ -26,11 +26,11 @@ enum AgentClient: String, CaseIterable, Identifiable {
 
   var displayName: String {
     switch self {
-    case .codex: return "Codex"
-    case .claudeCode: return "Claude Code"
-    case .claudeDesktop: return "Claude Desktop"
-    case .cursor: return "Cursor"
-    case .vsCode: return "VS Code"
+    case .codex: return String(localized: "Codex")
+    case .claudeCode: return String(localized: "Claude Code")
+    case .claudeDesktop: return String(localized: "Claude Desktop")
+    case .cursor: return String(localized: "Cursor")
+    case .vsCode: return String(localized: "VS Code")
     }
   }
 }
@@ -170,7 +170,7 @@ enum AgentClientRegistration {
     if let data = try? Data(contentsOf: url) {
       guard let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         return .failed(
-          "\(url.lastPathComponent) exists but isn't valid JSON — not touching it.")
+          "\(url.lastPathComponent) exists but isn't valid JSON, so Dayflow left it alone.")
       }
       config = existing
     }
