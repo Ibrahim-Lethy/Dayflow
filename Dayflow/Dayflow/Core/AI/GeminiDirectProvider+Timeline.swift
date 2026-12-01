@@ -193,6 +193,7 @@ extension GeminiDirectProvider {
       rules = rules.replacingOccurrences(
         of: ClaudeTimelinePrompt.nameGiven, with: ClaudeTimelinePrompt.nameMissing)
     }
+    rules += "\nSet appSites.workspace to the exact project name or workspace slug only when clearly identified by the source. Otherwise omit it."
     return rules.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 

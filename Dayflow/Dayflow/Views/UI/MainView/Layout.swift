@@ -61,9 +61,10 @@ extension MainView {
       }
       .sheet(item: $timelineEventEditor) { state in
         TimelineEventEditor(state: state, categories: categoryStore.categories) {
-          title, category, start, end in
+          title, category, start, end, tags, rule in
           try await saveTimelineEvent(
-            state: state, title: title, category: category, start: start, end: end)
+            state: state, title: title, category: category, start: start, end: end,
+            projectTags: tags, projectRule: rule)
         }
       }
       .alert("Calendar Edit", isPresented: Binding(

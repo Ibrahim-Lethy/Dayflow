@@ -163,9 +163,10 @@ struct BatchingConfig {
   )
 }
 
-struct AppSites: Codable {
+struct AppSites: Codable, Sendable {
   let primary: String?
   let secondary: String?
+  var workspace: String? = nil
 }
 
 struct ActivityCardData: Codable {

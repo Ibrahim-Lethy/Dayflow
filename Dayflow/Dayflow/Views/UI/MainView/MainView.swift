@@ -76,6 +76,7 @@ struct MainView: View {
   // Categories the user turned off in the chip row (keys from categoryFilterKey).
   // Session-only on purpose: their cards are dimmed, not hidden.
   @State var mutedCategoryKeys: Set<String> = []
+  @State var selectedProjectTag: String?
   @State var feedbackModalVisible = false
   @State var feedbackMessage: String = ""
   @State var feedbackShareLogs = true

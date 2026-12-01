@@ -261,6 +261,12 @@ struct ActivityCard: View {
         }
       }
 
+      if !activity.projectTags.isEmpty {
+        Label(activity.projectTags.joined(separator: " · "), systemImage: "tag")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+
       // Error message (if retry failed)
       if isFailedCard(activity), let statusLine = retryCoordinator.statusLine(for: activity.batchId)
       {

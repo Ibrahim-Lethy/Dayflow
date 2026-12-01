@@ -68,6 +68,7 @@ struct WeekTimelineGridView: View {
   var hideCardsForModeSwitch = false
   // Categories turned off in the chip row; their cards render dimmed.
   var mutedCategoryKeys: Set<String> = []
+  var projectTagFilter: String?
 
   // Opt-in fake data for #Preview; nil in production so loadActivities() runs normally.
   var previewPositionedActivities: [WeekPositionedActivity]? = nil
@@ -393,7 +394,7 @@ struct WeekTimelineGridView: View {
             if clicked < Date() { onDoubleClickEmptySlot(clicked) }
           }
         )
-      ForEach(positionedActivities) { item in
+      ForEach(positionedActivities.filter { $0.activity.matchesProjectTag(projectTagFilter) }) { item in
         let fullWidth = weekCardWidth(for: dayWidth)
         let gap: CGFloat = 2
         let cardWidth = max(0,

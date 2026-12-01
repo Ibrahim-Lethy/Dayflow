@@ -178,7 +178,7 @@ enum TimelineActivityLoader {
           screenshot: nil,
           appSites: card.appSites,
           isBackupGenerated: card.isBackupGenerated,
-          isUserModified: card.isUserModified
+          isUserModified: card.isUserModified, projectTags: card.projectTags ?? []
         )
       )
     }
