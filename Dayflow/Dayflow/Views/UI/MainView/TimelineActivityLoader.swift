@@ -133,7 +133,15 @@ enum TimelineActivityLoader {
         continue
       }
 
-      if adjustedEndDate < adjustedStartDate {
+      let storedTimeRange: Range<Int>?
+      if let start = card.startTs, let end = card.endTs, start < end {
+        storedTimeRange = start..<end
+      } else {
+        storedTimeRange = nil
+      }
+      if adjustedEndDate < adjustedStartDate
+        || (adjustedEndDate == adjustedStartDate && (storedTimeRange?.count ?? 0) >= 23 * 3600)
+      {
         adjustedEndDate =
           calendar.date(byAdding: .day, value: 1, to: adjustedEndDate) ?? adjustedEndDate
       }
@@ -157,6 +165,7 @@ enum TimelineActivityLoader {
           id: finalId,
           recordId: card.recordId,
           batchId: card.batchId,
+          storedTimeRange: storedTimeRange,
           startTime: adjustedStartDate,
           endTime: adjustedEndDate,
           title: card.title,

@@ -722,6 +722,11 @@ final class StorageManager: StorageManaging, @unchecked Sendable {
         print("✅ Added is_user_modified column to timeline_cards")
       }
 
+      for column in ["calendar_original_start_ts", "calendar_original_end_ts"]
+      where !timelineCardsColumns.contains(column) {
+        try db.execute(sql: "ALTER TABLE timeline_cards ADD COLUMN \(column) INTEGER")
+      }
+
       // Migration: remember the timezone each batch was recorded in, so its cards keep their
       // recorded clock times and day even when they're processed somewhere else.
       let batchColumns = try db.columns(in: "analysis_batches").map { $0.name }

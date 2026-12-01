@@ -241,6 +241,16 @@ extension MainView {
       }
       .buttonStyle(.plain)
       .pointingHandCursor()
+      if !calendarUndo.isEmpty {
+        Button(action: undoCalendarEdit) {
+          Image(systemName: "arrow.uturn.backward")
+            .frame(width: 28, height: 30)
+        }
+        .buttonStyle(.plain)
+        .disabled(calendarEditInProgress)
+        .help("Undo calendar edit")
+        .accessibilityLabel("Undo calendar edit")
+      }
       if dailyBrief.isFeatureEnabled {
         dailyBriefButton
       }

@@ -204,6 +204,7 @@ extension MainView {
             cardNormalVerticalPadding: TimelineCardLayout.normalVerticalPadding,
             cardHoverScale: TimelineCardLayout.hoverScale,
             cardPressedScale: TimelineCardLayout.pressedScale,
+            onCalendarEdit: performCalendarEdit,
             onDoubleClickEmptySlot: { presentNewTimelineEvent(near: $0) },
             mutedCategoryKeys: mutedCategoryKeys
           )
@@ -223,6 +224,7 @@ extension MainView {
             weekRange: timelineWeekRange,
             onSelectActivity: selectTimelineActivity,
             onClearSelection: { clearTimelineSelection() },
+            onCalendarEdit: performCalendarEdit,
             onDoubleClickEmptySlot: { presentNewTimelineEvent(near: $0) },
             weeklyHoursFrame: weeklyHoursFrame,
             footerState: timelineFooterState,
