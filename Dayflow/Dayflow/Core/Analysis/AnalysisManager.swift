@@ -58,6 +58,7 @@ final class AnalysisManager: AnalysisManaging {
 
   // Accessed only on queue. Persist the attempts so relaunching doesn't reset the budget.
   private static let automaticRetriesKey = "analysisAutomaticRetries"
+  private let minimumBatchDuration = 300
   private let automaticRetryLookback: TimeInterval = 48 * 3600
   private let automaticRetryDelays: [TimeInterval] = [5 * 60, 15 * 60, 60 * 60]
   private var nextScheduledCatchUp = Date.distantPast
@@ -412,6 +413,13 @@ final class AnalysisManager: AnalysisManaging {
     _ batchId: Int64, stepHandler: @escaping (LLMProcessingStep) -> Void,
     completion: @escaping (Result<Void, Error>) -> Void
   ) {
+    reprocessBatch(batchId, onlyIfEligible: false, stepHandler: stepHandler, completion: completion)
+  }
+
+  func reprocessBatch(
+    _ batchId: Int64, onlyIfEligible: Bool, stepHandler: @escaping (LLMProcessingStep) -> Void,
+    completion: @escaping (Result<Void, Error>) -> Void
+  ) {
     queue.async { [weak self] in
       guard let self = self else {
         DispatchQueue.main.async {
@@ -431,6 +439,18 @@ final class AnalysisManager: AnalysisManaging {
             userInfo: [NSLocalizedDescriptionKey: "This batch is already processing."])))
         }
         return
+      }
+
+      if onlyIfEligible {
+        do {
+          let batch = try StorageManager.shared.processingQueueBatches(batchId: batchId).first
+          guard let batch, self.processingQueueItem(for: batch, now: Date()).canRetry else {
+            throw ProcessingQueueRetryError.unavailable
+          }
+        } catch {
+          DispatchQueue.main.async { completion(.failure(error)) }
+          return
+        }
       }
 
       // Reset batch state and clear observations
@@ -457,6 +477,30 @@ final class AnalysisManager: AnalysisManaging {
         }
       )
     }
+  }
+
+  func processingQueueSnapshot() async throws -> [ProcessingQueueItem] {
+    let batches = try await Task.detached(priority: .utility) {
+      try StorageManager.shared.processingQueueBatches()
+    }.value
+    return await withCheckedContinuation { continuation in
+      queue.async {
+        let now = Date()
+        continuation.resume(returning: batches.map { self.processingQueueItem(for: $0, now: now) })
+      }
+    }
+  }
+
+  private func processingQueueItem(for batch: ProcessingQueueBatch, now: Date) -> ProcessingQueueItem {
+    let retry = automaticRetries[batch.id]
+    let isRecent = now.timeIntervalSince(batch.start) < automaticRetryLookback
+    let scheduledRetry = retry.flatMap {
+      isRecent && $0.attempts < automaticRetryDelays.count ? $0.nextAttemptAt : nil
+    }
+    return batch.queueItem(
+      inFlight: isBatchInFlight(batch.id), isOnline: ConnectivityMonitor.shared.isOnline,
+      dailyQuotaUntil: retry?.deferredForDailyQuota == true ? retry?.nextAttemptAt : nil,
+      scheduledRetry: scheduledRetry, minimumRecordingDuration: minimumBatchDuration, now: now)
   }
 
   /// The Retry button's queue calls this so the automatic catch-up never
@@ -649,11 +693,9 @@ final class AnalysisManager: AnalysisManaging {
       return
     }
 
-    let minimumDurationSeconds: TimeInterval = 300.0  // 5 minutes
-
-    if totalDurationSeconds < minimumDurationSeconds {
+    if totalDurationSeconds < TimeInterval(minimumBatchDuration) {
       print(
-        "Batch \(batchId) duration (\(totalDurationSeconds)s) is less than \(minimumDurationSeconds)s. Marking as 'skipped_short'."
+        "Batch \(batchId) duration (\(totalDurationSeconds)s) is less than \(minimumBatchDuration)s. Marking as 'skipped_short'."
       )
       self.updateBatchStatus(batchId: batchId, status: "skipped_short")
       completion?(.success(()))
@@ -699,7 +741,6 @@ final class AnalysisManager: AnalysisManaging {
     llmService.processBatch(batchId, progressHandler: progressHandler) {
       [weak self] (result: Result<ProcessedBatchResult, Error>) in
       guard let self else { return }
-      self.setBatchInFlight(batchId, false)
 
       let now = Date()
       let currentDayInfo = now.getDayInfoFor4AMBoundary()
@@ -740,6 +781,7 @@ final class AnalysisManager: AnalysisManaging {
           batchId: batchId
         )
 
+        self.setBatchInFlight(batchId, false)
         completion?(.success(()))
         self.catchUpFailedBatchesAfterSuccess()
 
@@ -758,7 +800,10 @@ final class AnalysisManager: AnalysisManaging {
             retry.deferredForDailyQuota = true
             retry.nextAttemptAt = quotaError.retryAt
             self.automaticRetries[batchId] = retry
+            self.setBatchInFlight(batchId, false)
           }
+        } else {
+          self.setBatchInFlight(batchId, false)
         }
         completion?(.failure(err))
       }
