@@ -188,7 +188,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     NotificationService.shared.start()
     DayflowAuthManager.shared.loadStoredSessionIfNeeded()
     // Turns on once the account's Pro or Plus plan loads, if the user switched it on.
-    PrivacyShield.shared.start()
+    if !DayflowLocalPolicy.isEnabled { PrivacyShield.shared.start() }
     SupportChatSession.shared.start()
     SupportChatSession.startFlowWaitlistMonitoring()
 

@@ -101,7 +101,19 @@ enum WhatsNewConfiguration {
 
   /// Update this content before shipping each release. Return nil to disable the modal entirely.
   static var configuredRelease: ReleaseNote? {
-    ReleaseNote(
+    if DayflowLocalPolicy.isEnabled {
+      return ReleaseNote(
+        version: "2.9.10",
+        title: "Your week on and off the Mac",
+        highlights: [
+          "Use Add event to log sleep, exercise or time away. Adjust the duration while keeping the end time fixed.",
+          "Open Weekly to compare your time with last week. Manual events take priority when activities overlap.",
+          "Turn on Redact uploads below the timeline to check future Gemini and Gemma uploads on this Mac. The filter can miss sensitive details and leaves local recordings unchanged.",
+        ],
+        socialPreview: nil, previewIntro: nil, previewImageNames: [], betaSignup: nil,
+        cta: nil, githubStar: nil, showsWeeklyFeedbackSurvey: false)
+    }
+    return ReleaseNote(
       version: targetVersion,
       title: String(localized: "Big privacy advancements for Dayflow"),
       highlights: [

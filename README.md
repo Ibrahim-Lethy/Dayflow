@@ -21,6 +21,20 @@
   </p>
 </div>
 
+## Dayflow Local
+
+This fork routes analysis to Gemini with your own API key. The upstream product overview below describes additional provider choices.
+
+- In **Add event**, choose **Sleep**, **Exercise** or **Away**, then adjust the title and times. The duration stepper changes the start and keeps the end fixed. Sleep starts with an eight-hour estimate ending at 7 AM or the current time, whichever comes first. Keep the activity tag when renaming an event.
+- **Weekly → Time accounted for** compares the selected week with the previous one. The current week compares only elapsed time. Weeks start Monday at 4 AM. Overlaps count once in this order — Sleep, Exercise, Away, other manual events, then Mac activity. Idle and system cards leave time untracked unless another event covers it.
+- **Redact uploads** in the timeline footer is off by default. Switch it on before starting analysis. The Mac uses Apple Vision and local pattern matching to cover rows containing common credential labels, token formats, email addresses, phone numbers and long numbers. It also removes matching lines from outgoing text, including chat tool results. No separate AI account or model download is needed.
+
+### What upload redaction covers
+
+Gemini analysis videos and Gemma fallback images are masked before encoding, including when processing old recordings again. Frames without readable text become black. An OCR or masking error stops that encoding attempt. Gemini text, chat, timeline, daily brief and Gemma requests use the same text rules.
+
+This is a best-effort filter. It can obscure ordinary content, slow analysis and miss secrets, especially small text, split fields, names, faces and unlabeled passwords. Manual event details can still appear in AI context. Use recording exclusions or pause recording for sensitive work. The switch leaves local recordings, logs, exports, requests in progress and previously uploaded data unchanged. It does not cover other providers or replace the upstream subscription model.
+
 ## Automatic Timeline
 
 Dayflow turns raw screen activity into a chronological timeline of what you actually did, so you can reconstruct the day without timers or manual notes.

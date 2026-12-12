@@ -147,7 +147,20 @@ struct PrivacyShieldCallout: View {
 struct PrivacyShieldFooterItem: View {
   @ObservedObject private var shield = PrivacyShield.shared
 
+  @AppStorage(LocalUploadRedaction.preference) private var redactUploads = false
+
   var body: some View {
+    if DayflowLocalPolicy.isEnabled {
+      Toggle("Redact uploads", isOn: $redactUploads)
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .help("Check new Gemini and Gemma uploads on this Mac for common credentials, emails and long numbers. May miss sensitive details. Local recordings and requests already in progress are unchanged.")
+    } else {
+      paidShield
+    }
+  }
+
+  private var paidShield: some View {
     PrivacyShieldToggle()
       .overlay(alignment: .bottomTrailing) {
         if !shield.calloutDismissed && !shield.showsOn {

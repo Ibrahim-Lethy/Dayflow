@@ -85,7 +85,7 @@ extension GemmaBackupProvider {
       ],
     ]
 
-    let requestData = try JSONSerialization.data(withJSONObject: requestBody)
+    let requestData = try LocalUploadRedaction.requestData(requestBody)
     request.httpBody = requestData
 
     let requestStart = Date()

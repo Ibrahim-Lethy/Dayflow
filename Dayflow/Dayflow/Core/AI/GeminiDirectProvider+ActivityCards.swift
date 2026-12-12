@@ -428,7 +428,7 @@ extension GeminiDirectProvider {
     let requestStart = Date()
 
     do {
-      request.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
+      request.httpBody = try LocalUploadRedaction.requestData(requestBody)
 
       let (data, response) = try await URLSession.shared.data(for: request)
       let requestDuration = Date().timeIntervalSince(requestStart)

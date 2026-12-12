@@ -131,7 +131,8 @@ actor VideoProcessingService {
     outputURL: URL,
     fps: Int = 1,
     useCompressedTimeline: Bool = true,
-    options: VideoEncodingOptions = .default
+    options: VideoEncodingOptions = .default,
+    redactForUpload: Bool = false
   ) async throws {
     guard !screenshots.isEmpty else {
       throw VideoProcessingError.noInputFiles
@@ -219,10 +220,18 @@ actor VideoProcessingService {
         continue
       }
 
+      let frame: CGImage
+      do {
+        frame = try redactForUpload ? LocalUploadRedaction.masked(cgImage) : cgImage
+      } catch {
+        writer.cancelWriting()
+        throw error
+      }
+
       // Create pixel buffer with aspect-fit compositing (letterbox/pillarbox as needed)
       guard
         let pixelBuffer = createPixelBuffer(
-          from: cgImage, canvasWidth: width, canvasHeight: height, pixelBufferPool: pixelBufferPool)
+          from: frame, canvasWidth: width, canvasHeight: height, pixelBufferPool: pixelBufferPool)
       else {
         print("⚠️ Failed to create pixel buffer for screenshot \(screenshot.id)")
         skippedFrames += 1
