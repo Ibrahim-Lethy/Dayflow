@@ -147,14 +147,19 @@ struct PrivacyShieldCallout: View {
 struct PrivacyShieldFooterItem: View {
   @ObservedObject private var shield = PrivacyShield.shared
 
-  @AppStorage(LocalUploadRedaction.preference) private var redactUploads = false
+  @AppStorage(LocalUploadRedaction.offlineKey) private var offline = false
 
   var body: some View {
     if DayflowLocalPolicy.isEnabled {
-      Toggle("Redact uploads", isOn: $redactUploads)
-        .toggleStyle(.switch)
-        .controlSize(.small)
-        .help("Check new Gemini and Gemma uploads on this Mac for common credentials, emails and long numbers. May miss sensitive details. Local recordings and requests already in progress are unchanged.")
+      Menu {
+        Text("Privacy Shield is always on")
+        Text("Filtered analysis still sends content to Google and can miss sensitive details.")
+        Toggle("Block cloud analysis and fallback", isOn: $offline)
+      } label: {
+        Label(offline ? "Cloud blocked" : "Privacy Shield", systemImage: "checkmark.shield")
+      }
+      .fixedSize()
+      .help("Checks text and screens locally before upload. Blocking stops new AI requests.")
     } else {
       paidShield
     }

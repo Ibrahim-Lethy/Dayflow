@@ -681,6 +681,7 @@ extension GeminiDirectProvider {
     }
 
     // Composite screenshots into compressed video (1fps)
+    try LocalUploadRedaction.checkCloudAccess()
     let videoService = VideoProcessingService()
     do {
       try await videoService.generateVideoFromScreenshots(
@@ -698,6 +699,7 @@ extension GeminiDirectProvider {
         redactForUpload: LocalUploadRedaction.enabled
       )
     } catch {
+      if error is LocalUploadRedaction.Blocked { throw error }
       print("[Gemini] ❌ Failed to composite screenshots into video: \(error.localizedDescription)")
       throw NSError(
         domain: "GeminiDirectProvider",

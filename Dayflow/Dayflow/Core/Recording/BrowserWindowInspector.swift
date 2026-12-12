@@ -85,7 +85,7 @@ final class BrowserWindowInspector: @unchecked Sendable {
     let title = Self.string(Self.attribute(window, kAXTitleAttribute as String))
     let titleKey = title ?? ""
 
-    if let cached = cachedDecision(pid: app.pid, titleKey: titleKey) {
+    if !LocalUploadRedaction.enabled, let cached = cachedDecision(pid: app.pid, titleKey: titleKey) {
       return cached.reason.map { (app, $0) }
     }
 
@@ -93,6 +93,9 @@ final class BrowserWindowInspector: @unchecked Sendable {
     var visits = 0
     collect(into: &signals, element: window, depth: 0, visits: &visits)
 
+    if LocalUploadRedaction.enabled, SensitiveScreen.contains([title, signals.url].compactMap { $0 }.joined(separator: " ")) {
+      return (app, .customSite)
+    }
     let privacy = BrowserWindowClassifier.classify(family: family, signals: signals)
     let decision = BrowserPrivacyPreferences.decision(
       privacy: privacy, urlString: signals.url, settings: settings)

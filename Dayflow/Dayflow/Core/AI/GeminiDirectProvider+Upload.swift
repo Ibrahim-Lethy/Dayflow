@@ -133,6 +133,7 @@ extension GeminiDirectProvider {
     request.httpBody = data
 
     let requestStart = Date()
+    try LocalUploadRedaction.checkCloudAccess()
     let (responseData, response) = try await URLSession.shared.data(for: request)
     let requestDuration = Date().timeIntervalSince(requestStart)
     let statusCode = (response as? HTTPURLResponse)?.statusCode
@@ -175,6 +176,7 @@ extension GeminiDirectProvider {
     request.httpBody = try JSONEncoder().encode(metadata)
 
     let startTime = Date()
+    try LocalUploadRedaction.checkCloudAccess()
     let (responseData, response) = try await URLSession.shared.data(for: request)
     let initDuration = Date().timeIntervalSince(startTime)
 
@@ -207,6 +209,7 @@ extension GeminiDirectProvider {
     uploadRequest.httpBody = data
 
     let uploadStartTime = Date()
+    try LocalUploadRedaction.checkCloudAccess()
     let (uploadResponseData, uploadResponse) = try await URLSession.shared.data(for: uploadRequest)
     let uploadDuration = Date().timeIntervalSince(uploadStartTime)
 
@@ -253,6 +256,7 @@ extension GeminiDirectProvider {
     }
 
     let requestStart = Date()
+    try LocalUploadRedaction.checkCloudAccess()
     let (data, response) = try await URLSession.shared.data(from: url)
     let requestDuration = Date().timeIntervalSince(requestStart)
     let statusCode = (response as? HTTPURLResponse)?.statusCode

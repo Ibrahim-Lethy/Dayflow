@@ -37,9 +37,11 @@ final class LocalUploadRedactionTests: XCTestCase {
 
   private struct Stub: ClaudeFrameTextRecognizing {
     var fail = false
+    var text: String?
     func recognizeText(in image: CGImage) throws -> [ClaudeRecognizedTextBlock] {
       if fail { throw VideoProcessingError.invalidImageData }
-      return []
+      guard let text else { return [] }
+      return [.init(text: text, confidence: 1, boundingBox: .init(x: 0, y: 0.8, width: 0.5, height: 0.1))]
     }
   }
 
@@ -97,5 +99,41 @@ final class LocalUploadRedactionTests: XCTestCase {
     let frame = try await generator.image(at: .zero).image
     XCTAssertLessThan(try brightness(frame, top: 78), 20)
     XCTAssertGreaterThan(try brightness(frame, top: 330), 230)
+  }
+
+  func testPrivateSitesHideEveryPixelAndToolDetailsOnRetry() throws {
+    let image = try fixture()
+    for sample in ["secure.rbcroyalbank.com", "Patient portal", "Available balance and transactions", "Sign in to banking", "mychart.org"] {
+      XCTAssertTrue(SensitiveScreen.contains(sample))
+      let masked = try LocalUploadRedaction.masked(image, recognizer: Stub(text: sample))
+      XCTAssertEqual(try brightness(masked, top: 330), 0)
+      for _ in 0..<2 {
+        let body = ["contents": [["functionResponse": ["response": ["title": sample + "\nPRIVATE_CANARY"]]]]]
+        let data = try LocalUploadRedaction.requestData(body, redact: true)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("PRIVATE_CANARY"))
+      }
+    }
+    XCTAssertThrowsError(try LocalUploadRedaction.checkCloudAccess(offline: true))
+    XCTAssertNoThrow(try LocalUploadRedaction.checkCloudAccess(offline: false))
+  }
+
+  func testSyntheticComparison() throws {
+    let sensitive = ["Barack Obama visited today", "123 Main Street, Seattle, WA 98101",
+      "Password: example", "user@example.com", "secure.td.com", "Savings account transactions"]
+    let ordinary = ["Weekly report", "Back to work", "File transfer", "Design review", "Run tests"]
+    let personal = try LocalPersonalData()
+    for model in [false, true] {
+      let start = Date()
+      func detected(_ text: String) -> Bool {
+        LocalUploadRedaction.matches(text) || (model && (SensitiveScreen.contains(text) || personal.matches(text)))
+      }
+      let misses = sensitive.filter { !detected($0) }
+      let falsePositives = ordinary.filter(detected)
+      print("Privacy sample model=\(model) misses=\(misses.count) false positives=\(falsePositives.count) ms=\(-start.timeIntervalSinceNow * 1000)")
+      if model {
+        XCTAssertEqual(misses, [])
+        XCTAssertEqual(falsePositives, [])
+      }
+    }
   }
 }
