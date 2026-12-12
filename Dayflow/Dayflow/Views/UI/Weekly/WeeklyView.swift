@@ -73,6 +73,7 @@ struct WeeklyView: View {
   @State private var dashboardSnapshot: WeeklyDashboardSnapshot
   @State private var isLoading = true
   @State private var selectedWeekRecordedMinutes: Int?
+  @State private var timeBudget: (current: WeeklyTimeBudget, previous: WeeklyTimeBudget, partial: Bool)?
   @State private var weeklyAccessProgress: WeeklyAccessProgressSnapshot
   @State private var notificationState: WeeklyAccessNotificationState = .idle
   @State private var weeklyLoadGeneration = 0
@@ -157,6 +158,12 @@ struct WeeklyView: View {
           .padding(.bottom, layout.headerBottomPadding)
 
           VStack(spacing: layout.sectionSpacing) {
+            if let timeBudget, !isLoading {
+              WeeklyTimeSection(
+                current: timeBudget.current, previous: timeBudget.previous,
+                isPartialWeek: timeBudget.partial)
+              .frame(width: layout.contentWidth)
+            }
             if shouldShowWeeklyDataGate {
               WeeklyDataRequirementView(
                 recordedMinutes: selectedWeekRecordedMinutes ?? 0,
@@ -318,7 +325,7 @@ struct WeeklyView: View {
   }
 
   private var isWeeklyAccessUnlocked: Bool {
-    weeklyAccessProgress.isComplete && !isManuallyLocked
+    (DayflowLocalPolicy.isEnabled || weeklyAccessProgress.isComplete) && !isManuallyLocked
   }
 
   private func refreshWeeklyAccessState() {
@@ -332,7 +339,7 @@ struct WeeklyView: View {
   }
 
   private func selectDefaultWeekOnEntry() {
-    guard isWeeklyAccessUnlocked else { return }
+    guard isWeeklyAccessUnlocked, !DayflowLocalPolicy.isEnabled else { return }
 
     let defaultRange = defaultWeekRangeOnEntry()
     guard defaultRange != weekRange else { return }
@@ -471,27 +478,26 @@ struct WeeklyView: View {
         from: previousRange.weekStart,
         to: previousRange.weekEnd
       )
+      let now = Date()
+      let previousCutoff = Calendar.current.date(byAdding: .day, value: -7, to: now) ?? now
+      let current = WeeklyTimeBudget(cards: cards, categories: categories, range: range, until: now)
+      let previous = WeeklyTimeBudget(
+        cards: previousCards, categories: categories, range: previousRange, until: previousCutoff)
       let snapshot = WeeklyDashboardBuilder.build(
-        cards: cards,
-        previousWeekCards: previousCards,
+        cards: cards.filter { $0.awayActivity == nil },
+        previousWeekCards: previousCards.filter { $0.awayActivity == nil },
         categories: categories,
         weekRange: range
       )
-      let recordedMinutes = Int(
-        StorageManager.shared.fetchTotalMinutesTracked(
-          from: range.weekStart,
-          to: range.weekEnd
-        ).rounded(.down)
-      )
-
-      return (snapshot: snapshot, selectedWeekRecordedMinutes: recordedMinutes)
+      return (snapshot: snapshot, time: (current, previous, now < range.weekEnd))
     }.value
 
     guard !Task.isCancelled, range == weekRange, loadGeneration == weeklyLoadGeneration else {
       return
     }
     dashboardSnapshot = loadResult.snapshot
-    selectedWeekRecordedMinutes = loadResult.selectedWeekRecordedMinutes
+    timeBudget = loadResult.time
+    selectedWeekRecordedMinutes = loadResult.time.0.seconds[.mac, default: 0] / 60
     isLoading = false
   }
 }
@@ -511,7 +517,7 @@ private struct WeeklyDataRequirementView: View {
 
   private var remainingText: String {
     let remainingMinutes = max(targetMinutes - recordedMinutes, 0)
-    return String(localized: "\(durationText(remainingMinutes)) more to unlock this week")
+    return String(localized: "\(durationText(remainingMinutes)) more for focus charts")
   }
 
   var body: some View {
@@ -526,11 +532,11 @@ private struct WeeklyDataRequirementView: View {
 
       VStack(spacing: 18) {
         VStack(spacing: 5) {
-          Text("Keep recording to unlock this week")
+          Text("Keep recording for focus charts")
             .font(.custom("InstrumentSerif-Regular", size: 24))
             .foregroundStyle(WeeklyPalette.text)
 
-          Text("Weekly insights need at least 15 hours of recorded activity for the selected week.")
+          Text("Focus charts need 15 hours of active Mac time in the selected week.")
             .font(.custom("Figtree-Regular", size: 14))
             .foregroundStyle(WeeklyPalette.secondaryText)
             .multilineTextAlignment(.center)
