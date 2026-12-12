@@ -34,6 +34,10 @@ extension Screenshot {
   /// Re-encodes the frame as JPEG, scaled down so its height is at most `maxHeight`.
   func jpegData(maxHeight: Int, quality: CGFloat) -> Data? {
     guard let image = loadCGImage() else { return nil }
+    return Self.jpegData(from: image, maxHeight: maxHeight, quality: quality)
+  }
+
+  static func jpegData(from image: CGImage, maxHeight: Int, quality: CGFloat) -> Data? {
     let maxPixelSize = Self.maxPixelSize(forHeight: maxHeight, image: image)
     guard let scaled = FrameStore.downscaled(image, maxPixelSize: maxPixelSize) else { return nil }
     return Self.encodeJPEG(scaled, quality: quality)

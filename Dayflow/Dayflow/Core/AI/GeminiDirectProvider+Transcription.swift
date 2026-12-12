@@ -308,7 +308,7 @@ extension GeminiDirectProvider {
     let requestStart = Date()
 
     do {
-      request.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
+      request.httpBody = try LocalUploadRedaction.requestData(requestBody)
 
       let (data, response) = try await URLSession.shared.data(for: request)
       let requestDuration = Date().timeIntervalSince(requestStart)
@@ -694,7 +694,8 @@ extension GeminiDirectProvider {
           averageBitRate: 1_200_000,
           codec: .h264,
           keyframeIntervalSeconds: 10
-        )
+        ),
+        redactForUpload: LocalUploadRedaction.enabled
       )
     } catch {
       print("[Gemini] ❌ Failed to composite screenshots into video: \(error.localizedDescription)")

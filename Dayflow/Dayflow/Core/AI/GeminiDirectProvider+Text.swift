@@ -33,7 +33,7 @@ extension GeminiDirectProvider {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 120
-        request.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
+        request.httpBody = try LocalUploadRedaction.requestData(requestBody)
 
         let requestStart = Date()
         let (data, response) = try await URLSession.shared.data(for: request)

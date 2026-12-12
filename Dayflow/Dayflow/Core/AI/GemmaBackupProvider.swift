@@ -40,8 +40,12 @@ final class GemmaBackupProvider {
     let sampledScreenshots = Swift.stride(from: 0, to: sortedScreenshots.count, by: strideAmount)
       .map { sortedScreenshots[$0] }
 
-    let frameData = sampledScreenshots.enumerated().compactMap { index, screenshot -> FrameData? in
-      guard let imageData = screenshot.jpegData(maxHeight: 720, quality: 0.7) else { return nil }
+    let redact = LocalUploadRedaction.enabled
+    let frameData = try sampledScreenshots.enumerated().compactMap { index, screenshot -> FrameData? in
+      guard let image = screenshot.loadCGImage() else { return nil }
+      let frame = try redact ? LocalUploadRedaction.masked(image) : image
+      guard let imageData = Screenshot.jpegData(from: frame, maxHeight: 720, quality: 0.7)
+      else { return nil }
       let base64String = imageData.base64EncodedString()
       let relativeTimestamp = TimeInterval(screenshot.capturedAt - firstTs)
       return FrameData(index: index + 1, base64Image: base64String, timestamp: relativeTimestamp)
