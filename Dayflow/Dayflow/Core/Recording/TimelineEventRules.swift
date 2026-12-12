@@ -89,3 +89,21 @@ enum TimelineEventRules {
     return DateInterval(start: start, end: end)
   }
 }
+
+enum AwayActivity: String, CaseIterable {
+  case sleep = "Sleep"
+  case exercise = "Exercise"
+  case away = "Away"
+
+  func interval(for selection: DateInterval, now: Date = Date()) -> DateInterval {
+    guard self == .sleep else { return selection }
+    let day = selection.start.getDayInfoFor4AMBoundary().startOfDay
+    let morning = Calendar.current.date(bySettingHour: 7, minute: 0, second: 0, of: day) ?? day
+    let wake = min(morning, now)
+    return DateInterval(start: wake.addingTimeInterval(-8 * 3600), end: wake)
+  }
+
+  static func matching(_ tag: String) -> Self? {
+    allCases.first { $0.rawValue.caseInsensitiveCompare(tag) == .orderedSame }
+  }
+}

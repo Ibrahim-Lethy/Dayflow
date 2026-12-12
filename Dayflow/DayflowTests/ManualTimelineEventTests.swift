@@ -8,6 +8,30 @@ final class ManualTimelineEventTests: XCTestCase {
     XCTAssertTrue(StorageManager.shared.dbURL.path.contains("DayflowTests-"))
   }
 
+  func testSleepPresetSpansTwoDaysAndKeepsOneEditableRecordAcrossWeeks() throws {
+    let (storage, directory) = try makeStorage()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let week = TimelineWeekRange.containing(Date(timeIntervalSince1970: 1_700_000_000))
+    let monday = week.weekStart.addingTimeInterval(6 * 3600)
+    let selected = DateInterval(start: monday, duration: 1800)
+    let sleep = AwayActivity.sleep.interval(for: selected)
+    XCTAssertEqual(sleep.duration, 8 * 3600)
+    XCTAssertEqual(Calendar.current.component(.hour, from: sleep.end), 7)
+    XCTAssertEqual(AwayActivity.exercise.interval(for: selected), selected)
+    XCTAssertEqual(AwayActivity.sleep.interval(for: selected, now: week.weekStart).end, week.weekStart)
+    let id = try storage.createUserTimelineCard(
+      title: "Night", category: "Personal", start: sleep.start, end: sleep.end, projectTags: ["Sleep"])
+    let morning = TimelineActivityLoader.dayPayload(for: monday, storageManager: storage)
+    let night = TimelineActivityLoader.dayPayload(for: sleep.start, storageManager: storage)
+    XCTAssertEqual(morning.activities.map(\.recordId), [id])
+    XCTAssertEqual(night.activities.map(\.recordId), [id])
+    XCTAssertEqual(morning.activities.first?.startTime, sleep.start)
+    XCTAssertEqual(morning.activities.first?.projectTags, ["Sleep"])
+    XCTAssertEqual(TimelineActivityLoader.activities(in: week, storageManager: storage).map(\.recordId), [id])
+    XCTAssertTrue(TimelineActivityLoader.dayPayload(
+      for: week.days[1].date, storageManager: storage).activities.isEmpty)
+  }
+
   func testValidationRejectsInvalidEvents() throws {
     let now = Date(timeIntervalSince1970: 2_000_000)
     XCTAssertThrowsError(

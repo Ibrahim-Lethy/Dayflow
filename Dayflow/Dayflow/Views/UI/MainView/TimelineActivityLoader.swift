@@ -53,21 +53,34 @@ enum TimelineActivityLoader {
   ) -> (dayString: String, timelineDate: Date, activities: [TimelineActivity]) {
     let timelineDate = timelineDisplayDate(from: selectedDate, now: now)
     let dayString = DateFormatter.yyyyMMdd.string(from: timelineDate)
-    let cards = storageManager.fetchTimelineCards(forDay: dayString)
-    let visibleCards = displayableCards(cards, storageManager: storageManager)
-    return (dayString, timelineDate, buildActivities(from: visibleCards))
+    let activities = activities(
+      starting: timelineDate.getDayInfoFor4AMBoundary().startOfDay,
+      through: dayString, storageManager: storageManager)
+    return (dayString, timelineDate, activities)
   }
 
   static func activities(
     in weekRange: TimelineWeekRange,
     storageManager: StorageManaging = StorageManager.shared
   ) -> [TimelineActivity] {
-    // Fetch by stored day so each card lands in the column for the day it was recorded on.
-    guard let firstDay = weekRange.days.first?.dayString,
-      let lastDay = weekRange.days.last?.dayString
-    else { return [] }
+    guard let lastDay = weekRange.days.last else { return [] }
+    return activities(starting: weekRange.weekStart, through: lastDay.dayString,
+      storageManager: storageManager)
+  }
+
+  private static func activities(
+    starting boundary: Date, through lastDay: String, storageManager: StorageManaging
+  ) -> [TimelineActivity] {
+    // A 24-hour event can start two logical days earlier across spring-forward.
+    let earliest = boundary.addingTimeInterval(-TimelineEventRules.maximumDuration)
+    let firstDay = earliest.getDayInfoFor4AMBoundary().dayString
     let cards = storageManager.fetchTimelineCards(fromDay: firstDay, throughDay: lastDay)
-    return buildActivities(from: displayableCards(cards, storageManager: storageManager))
+    let currentDay = boundary.getDayInfoFor4AMBoundary().dayString
+    let visible = cards.filter {
+      ($0.day >= currentDay || $0.isUserModified)
+        && shouldDisplay($0, storageManager: storageManager)
+    }
+    return buildActivities(from: visible).filter { $0.endTime > boundary }
   }
 
   static func shouldDisplay(_ card: TimelineCard, storageManager: StorageManaging) -> Bool {
@@ -78,13 +91,6 @@ enum TimelineActivityLoader {
   static func isRetryableFailedCard(_ card: TimelineCard, storageManager: StorageManaging) -> Bool {
     guard card.title == "Processing failed", let batchId = card.batchId else { return false }
     return hasRetrySourceScreenshots(for: batchId, storageManager: storageManager)
-  }
-
-  private static func displayableCards(
-    _ cards: [TimelineCard],
-    storageManager: StorageManaging
-  ) -> [TimelineCard] {
-    cards.filter { shouldDisplay($0, storageManager: storageManager) }
   }
 
   private static func hasRetrySourceScreenshots(
