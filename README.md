@@ -27,13 +27,15 @@ This fork routes analysis to Gemini with your own API key. The upstream product 
 
 - In **Add event**, choose **Sleep**, **Exercise** or **Away**, then adjust the title and times. The duration stepper changes the start and keeps the end fixed. Sleep starts with an eight-hour estimate ending at 7 AM or the current time, whichever comes first. Keep the activity tag when renaming an event.
 - **Weekly → Time accounted for** compares the selected week with the previous one. The current week compares only elapsed time. Weeks start Monday at 4 AM. Overlaps count once in this order — Sleep, Exercise, Away, other manual events, then Mac activity. Idle and system cards leave time untracked unless another event covers it.
-- **Redact uploads** in the timeline footer is off by default. Switch it on before starting analysis. The Mac uses Apple Vision and local pattern matching to cover rows containing common credential labels, token formats, email addresses, phone numbers and long numbers. It also removes matching lines from outgoing text, including chat tool results. No separate AI account or model download is needed.
+- **Privacy Shield** is always on in Dayflow Local. Its timeline menu can block new cloud AI requests, including fallback. Filtered analysis still sends content to Google. Blocking does not recall requests in flight or disable other network services.
 
 ### What upload redaction covers
 
-Gemini analysis videos and Gemma fallback images are masked before encoding, including when processing old recordings again. Frames without readable text become black. An OCR or masking error stops that encoding attempt. Gemini text, chat, timeline, daily brief and Gemma requests use the same text rules.
+Before encoding Gemini video or Gemma fallback images, Apple Vision reads each frame locally. Unreadable frames and detected sensitive screens go completely black. Other frames get row masks for secrets, names and addresses. The same detectors check text and tool output. Detector errors block the upload. Raw accessibility logs are omitted from the local build’s Gemini timeline requests.
 
-This is a best-effort filter. It can obscure ordinary content, slow analysis and miss secrets, especially small text, split fields, names, faces and unlabeled passwords. Manual event details can still appear in AI context. Use recording exclusions or pause recording for sensitive work. The switch leaves local recordings, logs, exports, requests in progress and previously uploaded data unchanged. It does not cover other providers or replace the upstream subscription model.
+The browser inspector uses the bundled sensitive-site categories, private browsing detection and custom domains when Accessibility is available. A small local classifier also looks for combinations of words typical of financial, medical and other private pages. Its training examples and weight calculation are in SensitiveScreen.swift. It runs alongside the system English name model and address detector, with no external model download or paid weights.
+
+This is best effort. Ordinary pages may be hidden, and OCR, unfamiliar sites, non-English names, faces and small text can slip through. Pause recording or exclude apps for sensitive work. Local recordings may still contain secrets. Reprocessing filters old recordings but leaves originals, exports and previous uploads intact.
 
 ## Automatic Timeline
 

@@ -493,6 +493,8 @@ extension DailyBriefGenerator {
       let bodyData: Data
       do {
         bodyData = try LocalUploadRedaction.requestData(body)
+      } catch let error as LocalUploadRedaction.Blocked {
+        throw error
       } catch {
         throw GenerationError(message: "Dayflow couldn't encode the Gemini request.")
       }

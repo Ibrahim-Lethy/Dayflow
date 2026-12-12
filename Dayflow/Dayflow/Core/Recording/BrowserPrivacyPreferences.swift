@@ -79,9 +79,10 @@ enum BrowserPrivacyPreferences {
   }
 
   static func settings(defaults: UserDefaults = .standard) -> Settings {
-    Settings(
-      hidePrivateWindows: hidePrivateWindows(defaults: defaults),
-      blockedCategories: blockedCategories(defaults: defaults),
+    let shield = LocalUploadRedaction.enabled && defaults === UserDefaults.standard
+    return Settings(
+      hidePrivateWindows: shield || hidePrivateWindows(defaults: defaults),
+      blockedCategories: shield ? Set(SiteCategory.allCases) : blockedCategories(defaults: defaults),
       customDomains: customBlockedDomains(defaults: defaults)
     )
   }
@@ -102,7 +103,7 @@ enum BrowserPrivacyPreferences {
 
     // A window Dayflow can't classify is always recorded. (An "If Dayflow can't tell" setting that
     // could hide the whole browser was removed; its old saved value is ignored.)
-    if privacy == .unknown {
+    if privacy == .unknown && !LocalUploadRedaction.enabled {
       return .record
     }
 

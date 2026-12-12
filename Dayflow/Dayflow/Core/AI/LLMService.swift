@@ -294,6 +294,7 @@ final class LLMService: LLMServicing {
                 screenshots, batchStartTime: batchStartTime, batchId: batchId)
             } catch {
               // Gemma only runs because Gemini failed, so Gemini's error is the one to report.
+              if error is LocalUploadRedaction.Blocked { throw error }
               throw fallbackState.geminiFailure ?? error
             }
           }
@@ -310,6 +311,7 @@ final class LLMService: LLMServicing {
               return try await gemmaProvider.transcribeScreenshots(
                 screenshots, batchStartTime: batchStartTime, batchId: batchId)
             } catch {
+              if error is LocalUploadRedaction.Blocked { throw error }
               throw fallbackState.geminiFailure ?? error
             }
           }
@@ -322,6 +324,7 @@ final class LLMService: LLMServicing {
               return try await gemmaProvider.generateActivityCards(
                 observations: observations, context: context, batchId: batchId)
             } catch {
+              if error is LocalUploadRedaction.Blocked { throw error }
               throw fallbackState.geminiFailure ?? error
             }
           }
@@ -339,6 +342,7 @@ final class LLMService: LLMServicing {
               return try await gemmaProvider.generateActivityCards(
                 observations: observations, context: context, batchId: batchId)
             } catch {
+              if error is LocalUploadRedaction.Blocked { throw error }
               throw fallbackState.geminiFailure ?? error
             }
           }
@@ -474,7 +478,7 @@ final class LLMService: LLMServicing {
   /// is tried and the batch waits. Being offline doesn't stop a `nextProvider` that runs on
   /// this Mac, so the batch can still go to it.
   private static func wasInterrupted(_ error: Error, nextProvider: LLMProviderID? = nil) -> Bool {
-    if Task.isCancelled || error is CancellationError { return true }
+    if error is LocalUploadRedaction.Blocked || Task.isCancelled || error is CancellationError { return true }
     let nsError = error as NSError
     if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled { return true }
     if let nextProvider, !needsInternet(nextProvider) { return false }

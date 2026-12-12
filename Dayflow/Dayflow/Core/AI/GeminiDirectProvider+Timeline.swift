@@ -56,7 +56,7 @@ extension GeminiDirectProvider {
     let windowStart = video.firstCapturedAt - video.firstCapturedAt % 60
     let windowEnd = video.lastCapturedAt - video.lastCapturedAt % 60 + 60
 
-    let accessibilityLog = await OneStepTimelineAccessibilityLog.load(
+    let accessibilityLog = LocalUploadRedaction.enabled ? nil : await OneStepTimelineAccessibilityLog.load(
       windowStart: windowStart, windowEnd: windowEnd, batchId: batchId)
     let rules = timelineRules(categories: context.categories)
     let inputs = timelineInputs(
